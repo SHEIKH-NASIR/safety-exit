@@ -5,9 +5,49 @@ import {
   Hazard,
   EmergencyIncidentSnapshot,
 } from "./types";
+import {
+  queueOfflineSos,
+  flushQueuedSosQueue,
+  buildOfflineSmsSosHref,
+} from "../offline/offlineManager";
 
 const STORAGE_KEY = "campusresq_local_demo_incidents";
 const SNAPSHOTS_STORAGE_KEY = "campusresq_emergency_snapshots";
+
+export function getBackendApiCandidateUrls(endpointPath: string): string[] {
+  const normalizedPath = endpointPath.startsWith("/") ? endpointPath : `/${endpointPath}`;
+  const urls: string[] = [];
+
+  if (
+    typeof window !== "undefined" &&
+    (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1") &&
+    window.location.port !== "3000"
+  ) {
+    urls.push(`http://localhost:3000${normalizedPath}`);
+    urls.push(`http://127.0.0.1:3000${normalizedPath}`);
+  }
+
+  const configuredAuthUrl =
+    (process.env.MAPPEDIN_AUTH_URL as string) ||
+    (typeof window !== "undefined" ? (window as any).MAPPEDIN_AUTH_URL : undefined);
+
+  if (configuredAuthUrl) {
+    try {
+      const authOrigin = new URL(configuredAuthUrl).origin;
+      const derivedUrl = `${authOrigin}${normalizedPath}`;
+      if (!urls.includes(derivedUrl)) {
+        urls.push(derivedUrl);
+      }
+    } catch {
+      // ignore invalid URL
+    }
+  }
+
+  if (!urls.includes(normalizedPath)) {
+    urls.push(normalizedPath);
+  }
+  return urls;
+}
 
 export class IncidentService {
   private incidents: Incident[] = [];
@@ -326,20 +366,40 @@ export class IncidentService {
     hazardsCount?: number;
   }): Promise<{
     success: boolean;
-    status: "sent" | "not_configured" | "failed" | "already_sent";
+    status: "sent" | "not_configured" | "failed" | "already_sent" | "queued_offline";
     message: string;
     recipient?: string;
+    smsHref?: string;
+    queuedCount?: number;
   }> {
-    const candidateUrls: string[] = [];
-    if (
-      typeof window !== "undefined" &&
-      (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1") &&
-      window.location.port !== "3000"
-    ) {
-      candidateUrls.push("http://localhost:3000/api/sos/notify-email");
-      candidateUrls.push("http://127.0.0.1:3000/api/sos/notify-email");
+    const smsHref = buildOfflineSmsSosHref({
+      incidentId: payload.incidentId,
+      locationName: payload.victimLocation || "Campus Room",
+      buildingName: payload.victimBuilding,
+      floorName: payload.victimFloor,
+      coordinates: payload.victimCoordinates,
+    });
+
+    if (typeof navigator !== "undefined" && navigator.onLine === false) {
+      const queuedCount = queueOfflineSos(payload);
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("campusresq-offline-queue-changed"));
+      }
+      return {
+        success: false,
+        status: "queued_offline",
+        message: "Offline: SOS saved and queued for auto-send when signal returns. Use SMS fallback below.",
+        smsHref,
+        queuedCount,
+      };
     }
-    candidateUrls.push("/api/sos/notify-email");
+
+    const explicitEmailUrl =
+      (process.env.SOS_EMAIL_API_URL as string) ||
+      (typeof window !== "undefined" ? (window as any).SOS_EMAIL_API_URL : undefined);
+    const candidateUrls = explicitEmailUrl
+      ? [explicitEmailUrl, ...getBackendApiCandidateUrls("/api/sos/notify-email")]
+      : getBackendApiCandidateUrls("/api/sos/notify-email");
 
     for (const url of candidateUrls) {
       try {
@@ -348,20 +408,35 @@ export class IncidentService {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload),
         });
-        if (res.ok) {
+        const contentType = res.headers.get("content-type") || "";
+        if (res.ok && contentType.includes("application/json")) {
           const data = await res.json();
-          return data;
+          return { ...data, smsHref };
         }
       } catch {
         // try next candidate endpoint
       }
     }
 
+    const queuedCount = queueOfflineSos(payload);
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("campusresq-offline-queue-changed"));
+    }
     return {
       success: false,
-      status: "failed",
-      message: "SOS created, but backend email service was unreachable. Please copy the SOS link manually.",
+      status: "queued_offline",
+      message: "Backend unreachable right now. SOS queued for auto-retry and ready for offline SMS fallback.",
+      smsHref,
+      queuedCount,
     };
+  }
+
+  async flushPendingSosEmails(): Promise<{ flushed: number; remaining: number }> {
+    const result = await flushQueuedSosQueue((item) => this.sendSosEmailNotification(item));
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("campusresq-offline-queue-changed"));
+    }
+    return result;
   }
 
   private loadFromStorage() {

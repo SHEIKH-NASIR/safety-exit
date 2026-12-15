@@ -146,14 +146,14 @@ export class EmergencyPanel {
     Object.assign(this.toggleButton.style, {
       position: "fixed",
       top: "12px",
-      right: "120px",
+      right: "128px",
       zIndex: "35",
       background: "#d93025",
       color: "#ffffff",
       border: "none",
       borderRadius: "999px",
-      padding: "10px 16px",
-      fontSize: "14px",
+      padding: "9px 14px",
+      fontSize: "13px",
       fontWeight: "700",
       boxShadow: "0 4px 14px rgba(217, 48, 37, 0.45)",
       cursor: "pointer",
@@ -225,27 +225,30 @@ export class EmergencyPanel {
     this.legendEl.id = "campusresqLegend";
     Object.assign(this.legendEl.style, {
       position: "fixed",
-      bottom: "16px",
-      left: "360px",
-      background: "rgba(255, 255, 255, 0.92)",
+      bottom: "12px",
+      left: "12px",
+      width: "316px",
+      boxSizing: "border-box",
+      background: "rgba(255, 255, 255, 0.94)",
       backdropFilter: "blur(6px)",
-      padding: "8px 12px",
+      padding: "7px 10px",
       borderRadius: "10px",
       boxShadow: "0 4px 16px rgba(0,0,0,0.15)",
       zIndex: "25",
-      fontSize: "12px",
-      display: "flex",
-      gap: "14px",
+      fontSize: "11px",
+      display: "none",
+      gap: "6px",
+      justifyContent: "space-between",
       alignItems: "center",
       border: "1px solid #e0e0e0",
       pointerEvents: "auto",
     });
 
     this.legendEl.innerHTML = `
-      <span style="font-weight:700; color:#333;">CampusResQ:</span>
-      <span style="display:flex; align-items:center; gap:4px;"><span style="color:#1a73e8; font-size:14px;">🚪</span> Entrance</span>
-      <span style="display:flex; align-items:center; gap:4px;"><span style="color:#188038; font-size:14px;">🏃</span> Safe Exit</span>
-      <span style="display:flex; align-items:center; gap:4px;"><span style="color:#d93025; font-size:14px;">⛔</span> Blocked Hazard</span>
+      <span style="font-weight:700; color:#333;">Legend:</span>
+      <span style="display:flex; align-items:center; gap:3px;"><span style="color:#1a73e8; font-size:13px;">🚪</span> Entrance</span>
+      <span style="display:flex; align-items:center; gap:3px;"><span style="color:#188038; font-size:13px;">🏃</span> Safe Exit</span>
+      <span style="display:flex; align-items:center; gap:3px;"><span style="color:#d93025; font-size:13px;">⛔</span> Blocked</span>
     `;
     document.body.appendChild(this.legendEl);
 
@@ -260,9 +263,9 @@ export class EmergencyPanel {
       @media (max-width: 899.98px) {
         #emergencyModeToggle {
           top: 10px !important;
-          right: 90px !important;
+          right: 124px !important;
           font-size: 12px !important;
-          padding: 8px 12px !important;
+          padding: 8px 11px !important;
         }
         #emergencyPanelReopenBtn {
           top: 54px !important;
@@ -283,9 +286,11 @@ export class EmergencyPanel {
         }
         #campusresqLegend {
           left: 10px !important;
-          bottom: 140px !important;
+          top: 56px !important;
+          bottom: auto !important;
+          width: auto !important;
           font-size: 11px !important;
-          padding: 6px 10px !important;
+          padding: 5px 9px !important;
         }
       }
       @keyframes pulse {
@@ -331,6 +336,10 @@ export class EmergencyPanel {
 
   setEmergencyMode(active: boolean) {
     this.isEmergencyMode = active;
+    if (this.legendEl) {
+      this.legendEl.style.display =
+        active || hazardStore.getActiveHazards().length > 0 ? "flex" : "none";
+    }
 
     if (active) {
       this.toggleButton.style.background = "#b71c1c";
@@ -1643,15 +1652,39 @@ export class EmergencyPanel {
     this.handleFindNearestExit();
   }
 
-  private handleFindNearestExit() {
+  public handleFindNearestExit(options?: { suppressAlert?: boolean }): NearestExitResult | null {
     const startSpace = this.callbacks.getCurrentStartSpace();
     if (!startSpace) {
-      alert("Please select your current location (From) in the route picker first!");
-      return;
+      if (!options?.suppressAlert) {
+        alert("Please select your current location (From) in the route picker first!");
+      }
+      return null;
+    }
+
+    // Ensure route picker startSelector is synced when startSpace came from focus/fallback
+    const startSel = document.getElementById("startSpace") as HTMLSelectElement | null;
+    if (startSel && !startSel.value && startSpace.id) {
+      this.callbacks.setStartSpace(startSpace.id);
     }
 
     this.hideWarning();
-    const currentBuildingId = this.getCurrentBuildingId();
+    let currentBuildingId = this.getCurrentBuildingId();
+    // Derive exact building from startSpace's floor if available so cross-building voice switches never search the wrong building
+    const sFloorId = typeof (startSpace as any).floor === "string"
+      ? (startSpace as any).floor
+      : (startSpace as any).floor?.id;
+    if (sFloorId) {
+      try {
+        const stacks = this.mapData.getByType("floor-stack") as any[];
+        const owner = stacks.find(
+          (fs) => Array.isArray(fs.floors) && fs.floors.some((fl: any) => (typeof fl === "string" ? fl : fl?.id) === sFloorId)
+        );
+        if (owner?.id) {
+          currentBuildingId = owner.id;
+        }
+      } catch {}
+    }
+
     const result: NearestExitResult = safeRouteService.findNearestSafeExit(
       startSpace as any,
       this.mapData,
@@ -1664,7 +1697,9 @@ export class EmergencyPanel {
       if (resultBox) resultBox.style.display = "none";
       this.callbacks.onClearNavigation();
       const warningMsg = "NO SAFE ROUTE AVAILABLE — YOUR DESTINATION CANNOT BE REACHED WITHOUT CROSSING A BLOCKED AREA.";
-      alert(warningMsg);
+      if (!options?.suppressAlert) {
+        alert(warningMsg);
+      }
       this.showWarning(
         `🚨 ${warningMsg}<br/><br/>` +
         `All eligible emergency exits from <b>${result.startLocationName}</b> are currently unreachable or blocked by active hazards.<br/><br/>` +
@@ -1673,7 +1708,7 @@ export class EmergencyPanel {
 
       // Populate alternative exits list with blocked reasons
       this.renderAlternativeExits(result.alternativeExits);
-      return;
+      return result;
     }
 
     // Success: Safe route found
@@ -1707,6 +1742,7 @@ export class EmergencyPanel {
         this.callbacks.onRouteGenerated(result.directions, destTarget as any);
       }
     }
+    return result;
   }
 
   private recalculateCurrentRoute() {
@@ -2345,6 +2381,8 @@ export class EmergencyPanel {
           this.showToast("⚠️ SOS created. Email is not configured; copy the SOS link manually.");
         } else if (result.status === "already_sent") {
           // No duplicate toast needed
+        } else if (result.status === "queued_offline") {
+          this.showToast("📡 Offline: SOS saved & queued for auto-send. SMS fallback ready.");
         } else {
           this.showToast("⚠️ SOS created, but email delivery failed. Please copy the SOS link manually.");
         }
@@ -2494,11 +2532,15 @@ export class EmergencyPanel {
     }
   }
 
-  updateEmailDeliveryStatus(result: { status: string; message?: string }) {
+  updateEmailDeliveryStatus(result: { status: string; message?: string; smsHref?: string }) {
     this.lastEmailDeliveryStatus = result;
     if (!this.incidentModalEl) return;
     const statusEl = this.incidentModalEl.querySelector("#sosEmailDeliveryStatus") as HTMLDivElement | null;
     if (!statusEl) return;
+
+    const smsBtnHtml = result.smsHref
+      ? `<div style="margin-top:6px;"><a href="${result.smsHref}" style="display:inline-flex; align-items:center; gap:5px; background:#0f172a; color:#fff; text-decoration:none; padding:5px 10px; border-radius:6px; font-size:11px; font-weight:700;">📩 Send Offline SMS SOS</a></div>`
+      : "";
 
     statusEl.style.display = "block";
     if (result.status === "sending") {
@@ -2515,17 +2557,22 @@ export class EmergencyPanel {
       statusEl.style.background = "#fef9c3";
       statusEl.style.color = "#854d0e";
       statusEl.style.border = "1px solid #fef08a";
-      statusEl.innerHTML = `⚠️ <b>SOS created.</b> Email is not configured; copy the SOS link manually.`;
+      statusEl.innerHTML = `⚠️ <b>SOS created.</b> Email is not configured; copy the SOS link manually.${smsBtnHtml}`;
     } else if (result.status === "already_sent") {
       statusEl.style.background = "#f1f5f9";
       statusEl.style.color = "#475569";
       statusEl.style.border = "1px solid #cbd5e1";
       statusEl.innerHTML = `ℹ️ Email alert was already dispatched for this incident.`;
+    } else if (result.status === "queued_offline") {
+      statusEl.style.background = "#fff7ed";
+      statusEl.style.color = "#9a3412";
+      statusEl.style.border = "1px solid #fdba74";
+      statusEl.innerHTML = `📡 <b>No internet connection.</b> SOS queued and will auto-send when signal returns.${smsBtnHtml}`;
     } else {
       statusEl.style.background = "#fee2e2";
       statusEl.style.color = "#991b1b";
       statusEl.style.border = "1px solid #fca5a5";
-      statusEl.innerHTML = `⚠️ <b>SOS created</b>, but email delivery failed. Please copy the SOS link manually.`;
+      statusEl.innerHTML = `⚠️ <b>SOS created</b>, but email delivery failed. Copy the link or use SMS fallback.${smsBtnHtml}`;
     }
   }
 

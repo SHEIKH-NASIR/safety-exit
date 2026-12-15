@@ -28,15 +28,33 @@ import { saveTemplateAsFile } from "./fileDownloader";
 import { DynamicPositionUpdater, getCurrentPosition } from "./positionUpdater";
 import { emergencyPanel } from "./emergency/emergencyPanel";
 import { exitRegistry } from "./emergency/exitRegistry";
-import { doesRouteIntersectPolygon, isPointInPolygon } from "./emergency/safeRouteService";
+import {
+  doesRouteIntersectPolygon,
+  isPointInPolygon,
+  safeRouteService,
+  buildDirectionOptions,
+  RouteAccessMode,
+} from "./emergency/safeRouteService";
 import { hazardStore, CONFIGURED_BUILDINGS } from "./emergency/hazardStore";
 import { BuildingEntranceExit } from "./emergency/types";
+import QRCode from "qrcode";
+import {
+  registerCampusOfflineWorker,
+  saveCampusOfflineSnapshot,
+  loadCampusOfflineSnapshot,
+  findOfflineSafeExitRoute,
+  getQueuedSosCount,
+  buildOfflineSmsSosHref,
+} from "./offline/offlineManager";
+
+registerCampusOfflineWorker();
 let currentStartBuildingId: string = "fs_6878b1ed316caa000b260be2";
 let currentStartFloorId: string = "m_c5bac871ab66226c";
 let currentDestBuildingId: string = "fs_6878b1ed316caa000b260be2";
 let currentDestFloorId: string = "m_c5bac871ab66226c";
 let currentNavBuildingId: string = "fs_6878b1ed316caa000b260be2"; // Default: Office Building 1
 import { incidentService } from "./emergency/incidentService";
+import { CampusResQVoiceAssistant, pickFridayFemaleVoice } from "./ai/voiceAssistant";
 (window as any).hazardStore = hazardStore;
 (window as any).exitRegistry = exitRegistry;
 (window as any).emergencyPanel = emergencyPanel;
@@ -1308,6 +1326,20 @@ function setupCategoryDropdown(
   return ts;
 }
 
+function getInstructionArrowIcon(text: string): string {
+  const s = (text || "").toLowerCase();
+  if (/\b(arrived|reached|safe zone|destination reached)\b/.test(s)) return "🏁";
+  if (/\b(u-turn|turn around)\b/.test(s)) return "↩️";
+  if (/\b(elevator|lift)\b/.test(s)) return "🛗";
+  if (/\b(stairs|staircase|stairwell|climb|descend|floor)\b/.test(s)) return "🪜";
+  if (/\b(slight left|bear left|keep left)\b/.test(s)) return "↖️";
+  if (/\b(slight right|bear right|keep right)\b/.test(s)) return "↗️";
+  if (/\b(left)\b/.test(s)) return "↰";
+  if (/\b(right)\b/.test(s)) return "↱";
+  if (/\b(exit|door)\b/.test(s)) return "🚪";
+  return "⬆️";
+}
+
 function showInstructionBanner(
   text: string,
   upcoming?: string,
@@ -1321,34 +1353,45 @@ function showInstructionBanner(
     banner = document.createElement("div");
     banner.id = "nav-instruction-banner";
     banner.style.position = "fixed";
-    banner.style.top = "16px";
+    banner.style.top = "14px";
     banner.style.left = "50%";
     banner.style.transform = "translateX(-50%)";
-    banner.style.maxWidth = "min(90%, 480px)";
-    banner.style.background = "rgba(20,20,20,0.9)";
+    banner.style.maxWidth = "min(92%, 490px)";
+    banner.style.background = "rgba(15, 23, 42, 0.94)";
+    banner.style.backdropFilter = "blur(8px)";
+    (banner.style as any).webkitBackdropFilter = "blur(8px)";
     banner.style.color = "#fff";
-    banner.style.padding = "10px 20px";
-    banner.style.borderRadius = "10px";
+    banner.style.padding = "10px 14px";
+    banner.style.borderRadius = "14px";
     banner.style.zIndex = "9998";
-    banner.style.textAlign = "center";
-    banner.style.boxShadow = "0 2px 10px rgba(0,0,0,0.35)";
+    banner.style.textAlign = "left";
+    banner.style.boxShadow = "0 6px 24px rgba(0,0,0,0.34)";
+    banner.style.border = "1px solid rgba(255,255,255,0.14)";
     banner.style.lineHeight = "1.35";
     banner.style.pointerEvents = "none";
     document.body.appendChild(banner);
   }
 
+  const arrowGlyph = getInstructionArrowIcon(text);
   banner.innerHTML = `
-    <div style="font-size:16px; font-weight:600;">${text}</div>
-    ${
-      upcoming
-        ? `<div style="font-size:12px; opacity:0.7; margin-top:4px;">Then: ${upcoming}</div>`
-        : ""
-    }
-    ${
-      etaText
-        ? `<div style="font-size:12px; opacity:0.85; margin-top:6px; font-weight:600;">${etaText}</div>`
-        : ""
-    }
+    <div style="display:flex; align-items:center; gap:12px;">
+      <div style="width:40px; height:40px; border-radius:10px; background:rgba(56,189,248,0.2); border:1px solid rgba(56,189,248,0.45); display:flex; align-items:center; justify-content:center; font-size:22px; flex-shrink:0;">
+        ${arrowGlyph}
+      </div>
+      <div style="flex:1; min-width:0;">
+        <div style="font-size:15px; font-weight:700; color:#f8fafc;">${text}</div>
+        ${
+          upcoming
+            ? `<div style="font-size:12px; opacity:0.75; margin-top:2px;">Then: ${upcoming}</div>`
+            : ""
+        }
+        ${
+          etaText
+            ? `<div style="font-size:11px; color:#7dd3fc; margin-top:4px; font-weight:700;">${etaText}</div>`
+            : ""
+        }
+      </div>
+    </div>
   `;
 
   banner.style.display = "block";
@@ -1365,16 +1408,45 @@ function hideInstructionBanner() {
 // having to touch every individual `new SpeechSynthesisUtterance(...)`
 // call site. `buzz` defaults to true — pass `{ buzz: false }` for
 // non-turn speech like the initial voice-priming test utterance.
+let deferFirstNavSpeech = false;
+
 function speakInstruction(text: string, opts?: { buzz?: boolean }) {
   const shouldBuzz = opts?.buzz ?? true;
 
-  if (!voiceMuted) {
+  if (!voiceMuted && typeof window !== "undefined" && "speechSynthesis" in window) {
+    (window as any).__campusResqLastNavSpeech = { text, time: Date.now() };
+    const navLog: { text: string; time: number }[] = ((window as any).__navSpeechLog =
+      (window as any).__navSpeechLog || []);
+    navLog.push({ text, time: Date.now() });
+    if (navLog.length > 20) navLog.shift();
+
+    if (window.speechSynthesis.paused) {
+      window.speechSynthesis.resume?.();
+    }
+
     const utterance = new SpeechSynthesisUtterance(text);
-    utterance.lang = "en-US";
-    utterance.pitch = 1;
-    utterance.rate = 0.95;
+    const femaleVoice = pickFridayFemaleVoice();
+    if (femaleVoice) {
+      utterance.voice = femaleVoice;
+      utterance.lang = femaleVoice.lang || "en-US";
+    } else {
+      utterance.lang = "en-US";
+    }
+    utterance.pitch = femaleVoice ? 1.05 : 1.15;
+    utterance.rate = 0.98;
     utterance.volume = 1;
-    speechSynthesis.speak(utterance);
+
+    const bag: any[] = ((window as any).__campusResqUtterances =
+      (window as any).__campusResqUtterances || []);
+    bag.push(utterance);
+    const cleanup = () => {
+      const idx = bag.indexOf(utterance);
+      if (idx >= 0) bag.splice(idx, 1);
+    };
+    utterance.onend = cleanup;
+    utterance.onerror = cleanup;
+
+    window.speechSynthesis.speak(utterance);
   }
 
   // ✅ Haptic buzz fires on the turn/announcement regardless of mute state
@@ -1709,6 +1781,125 @@ function hideGenderPrompt() {
   if (overlay) overlay.style.display = "none";
 }
 
+function updateOfflineIndicator(): void {
+  const pill = document.getElementById("crqOfflinePill") as HTMLDivElement | null;
+  if (!pill) return;
+  const offline = typeof navigator !== "undefined" && navigator.onLine === false;
+  const queued = getQueuedSosCount();
+  if (offline || queued > 0) {
+    pill.style.display = "inline-flex";
+    pill.textContent = offline
+      ? `📡 Offline Mode${queued > 0 ? ` (${queued} SOS queued)` : ""}`
+      : `📡 ${queued} Queued SOS Ready`;
+  } else {
+    pill.style.display = "none";
+  }
+}
+
+function showOfflineFallbackOverlay(reasonMsg?: string): void {
+  const snapshot = loadCampusOfflineSnapshot();
+  let overlay = document.getElementById("crqOfflineFallbackOverlay") as HTMLDivElement | null;
+  if (!overlay) {
+    overlay = document.createElement("div");
+    overlay.id = "crqOfflineFallbackOverlay";
+    Object.assign(overlay.style, {
+      position: "fixed",
+      inset: "0",
+      zIndex: "10005",
+      background: "rgba(15, 23, 42, 0.92)",
+      backdropFilter: "blur(6px)",
+      display: "flex",
+      alignItems: "center",
+      justifyContent: "center",
+      padding: "16px",
+      color: "#0f172a",
+    });
+    document.body.appendChild(overlay);
+  }
+
+  const spaces = snapshot?.spaces || [];
+  const optionsHtml = spaces
+    .slice(0, 250)
+    .map((s) => `<option value="${s.id}">${s.name} (${s.floorLabel})</option>`)
+    .join("");
+
+  overlay.innerHTML = `
+    <div style="background:#fff; border-radius:16px; max-width:460px; width:100%; padding:20px; box-shadow:0 16px 40px rgba(0,0,0,0.4);">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+        <div style="font-size:16px; font-weight:800; color:#9a3412;">📡 CampusResQ Offline Emergency Mode</div>
+        <button id="crqOfflineCloseBtn" type="button" style="border:none; background:#f1f5f9; border-radius:50%; width:30px; height:30px; cursor:pointer; font-weight:700;">✕</button>
+      </div>
+      <div style="font-size:12px; color:#475569; margin-bottom:12px;">
+        ${reasonMsg || "Live 3D map is offline."} Using cached campus safety graph${snapshot?.savedAt ? ` (saved ${new Date(snapshot.savedAt).toLocaleString()})` : ""}.
+      </div>
+      ${
+        spaces.length > 0
+          ? `<label style="font-size:12px; font-weight:700; display:block; margin-bottom:4px;">Your Current Room:</label>
+             <select id="crqOfflineSpaceSelect" style="width:100%; padding:9px; border-radius:8px; border:1px solid #cbd5e1; margin-bottom:10px;">${optionsHtml}</select>
+             <div style="display:flex; gap:8px; margin-bottom:12px;">
+               <button id="crqOfflineFindExitBtn" type="button" style="flex:1; background:#16a34a; color:#fff; border:none; border-radius:8px; padding:10px; font-weight:700; cursor:pointer;">🏃 Safe Exit Steps</button>
+               <button id="crqOfflineQueueSosBtn" type="button" style="flex:1; background:#dc2626; color:#fff; border:none; border-radius:8px; padding:10px; font-weight:700; cursor:pointer;">🆘 Queue SOS + SMS</button>
+             </div>
+             <div id="crqOfflineRouteOutput" style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:10px; padding:10px; font-size:12px; color:#1e293b; display:none;"></div>`
+          : `<div style="background:#fff7ed; border:1px solid #fdba74; border-radius:8px; padding:10px; font-size:12px; color:#9a3412;">No cached room data found yet. Open CampusResQ once while online to cache campus rooms and exits.</div>`
+      }
+    </div>
+  `;
+  overlay.style.display = "flex";
+
+  overlay.querySelector("#crqOfflineCloseBtn")?.addEventListener("click", () => {
+    overlay!.style.display = "none";
+  });
+
+  const sel = overlay.querySelector("#crqOfflineSpaceSelect") as HTMLSelectElement | null;
+  const out = overlay.querySelector("#crqOfflineRouteOutput") as HTMLDivElement | null;
+
+  overlay.querySelector("#crqOfflineFindExitBtn")?.addEventListener("click", () => {
+    if (!snapshot || !sel || !out) return;
+    const res = findOfflineSafeExitRoute(snapshot, sel.value);
+    out.style.display = "block";
+    if (!res) {
+      out.textContent = "Unable to compute offline exit from this room.";
+      return;
+    }
+    out.innerHTML = `
+      <div style="font-weight:800; color:#15803d; margin-bottom:6px;">Nearest Exit: ${res.exit.name} (~${res.distanceMeters}m ${res.direction})</div>
+      <ol style="margin:0; padding-left:18px; line-height:1.45;">
+        ${res.steps.map((st) => `<li>${st}</li>`).join("")}
+      </ol>
+    `;
+  });
+
+  overlay.querySelector("#crqOfflineQueueSosBtn")?.addEventListener("click", async () => {
+    if (!snapshot || !sel || !out) return;
+    const sp = snapshot.spaces.find((s) => s.id === sel.value);
+    const incId = `INC-OFF-${Date.now().toString(36).toUpperCase()}`;
+    const smsHref = buildOfflineSmsSosHref({
+      incidentId: incId,
+      locationName: sp?.name || sel.value,
+      floorName: sp?.floorLabel,
+      coordinates: sp ? { latitude: sp.lat, longitude: sp.lng } : undefined,
+    });
+    const url = new URL(window.location.href);
+    url.search = "";
+    url.searchParams.set("start", sel.value);
+    const emailRes = await incidentService.sendSosEmailNotification({
+      incidentId: incId,
+      sosUrl: url.toString(),
+      victimLocation: sp?.name || sel.value,
+      victimFloor: sp?.floorLabel,
+      victimCoordinates: sp ? { latitude: sp.lat, longitude: sp.lng } : undefined,
+      timeReported: new Date().toLocaleTimeString(),
+    });
+    updateOfflineIndicator();
+    out.style.display = "block";
+    out.innerHTML = `
+      <div style="font-weight:700; color:#b91c1c; margin-bottom:6px;">${emailRes.message}</div>
+      <a href="${smsHref}" style="display:inline-flex; align-items:center; gap:6px; background:#0f172a; color:#fff; text-decoration:none; padding:7px 12px; border-radius:8px; font-weight:700;">📩 Send Offline SMS SOS</a>
+    `;
+  });
+}
+
 async function init(mapDataOptions: TGetMapDataOptions) {
   let currentTickSpeedMs = 1000;
 
@@ -1719,6 +1910,9 @@ async function init(mapDataOptions: TGetMapDataOptions) {
   } catch (err: any) {
     console.error("❌ Failed to load Mappedin map data:", err);
     showAuthErrorToast(`Map Load Error: ${err?.message || "Failed to load map data."}`);
+    if (loadCampusOfflineSnapshot()) {
+      showOfflineFallbackOverlay("Live map unavailable — using cached offline safety mode.");
+    }
     return;
   }
   console.log("FLOORS:", mapData.getByType("floor"));
@@ -2135,15 +2329,18 @@ async function init(mapDataOptions: TGetMapDataOptions) {
 
     collapseDashboardsAfterRouteSuccess();
 
-    // Voice guidance for first instruction
-    if (activeInstructions.length > 0) {
+    // Voice guidance for first instruction (deferred when Friday confirms route first)
+    if (activeInstructions.length > 0 && !deferFirstNavSpeech) {
       speakInstruction(activeInstructions[0].instruction);
     }
 
     return true;
   }
 
-  function executeRouteGeneration(options?: { destinationId?: string; isEmergency?: boolean }): boolean {
+  let suppressRouteAlert = false;
+
+  function executeRouteGeneration(options?: { destinationId?: string; isEmergency?: boolean; suppressAlert?: boolean }): boolean {
+    suppressRouteAlert = Boolean(options?.suppressAlert);
     if (options?.destinationId) {
       const targetId = options.destinationId;
       const door = mapData.getById("door", targetId);
@@ -2273,7 +2470,7 @@ async function init(mapDataOptions: TGetMapDataOptions) {
           hideRouteSummary();
           const directionsListEl = document.getElementById("directionsList");
           if (directionsListEl) directionsListEl.innerHTML = "";
-          alert("NO SAFE ROUTE AVAILABLE — YOUR DESTINATION CANNOT BE REACHED WITHOUT CROSSING A BLOCKED AREA.");
+          if (!suppressRouteAlert) alert("NO SAFE ROUTE AVAILABLE — YOUR DESTINATION CANNOT BE REACHED WITHOUT CROSSING A BLOCKED AREA.");
           return false;
         }
 
@@ -2286,7 +2483,7 @@ async function init(mapDataOptions: TGetMapDataOptions) {
           hideRouteSummary();
           const directionsListEl = document.getElementById("directionsList");
           if (directionsListEl) directionsListEl.innerHTML = "";
-          alert("NO SAFE ROUTE AVAILABLE — YOUR DESTINATION CANNOT BE REACHED WITHOUT CROSSING A BLOCKED AREA.");
+          if (!suppressRouteAlert) alert("NO SAFE ROUTE AVAILABLE — YOUR DESTINATION CANNOT BE REACHED WITHOUT CROSSING A BLOCKED AREA.");
           return false;
         }
 
@@ -2301,7 +2498,7 @@ async function init(mapDataOptions: TGetMapDataOptions) {
           hideRouteSummary();
           const directionsListEl = document.getElementById("directionsList");
           if (directionsListEl) directionsListEl.innerHTML = "";
-          alert("NO SAFE ROUTE AVAILABLE — YOUR DESTINATION CANNOT BE REACHED WITHOUT CROSSING A BLOCKED AREA.");
+          if (!suppressRouteAlert) alert("NO SAFE ROUTE AVAILABLE — YOUR DESTINATION CANNOT BE REACHED WITHOUT CROSSING A BLOCKED AREA.");
           return false;
         }
         if (endFloorId && hazardStore.isFloorBlocked(endFloorId, eBuilding)) {
@@ -2312,7 +2509,7 @@ async function init(mapDataOptions: TGetMapDataOptions) {
           hideRouteSummary();
           const directionsListEl = document.getElementById("directionsList");
           if (directionsListEl) directionsListEl.innerHTML = "";
-          alert("NO SAFE ROUTE AVAILABLE — YOUR DESTINATION CANNOT BE REACHED WITHOUT CROSSING A BLOCKED AREA.");
+          if (!suppressRouteAlert) alert("NO SAFE ROUTE AVAILABLE — YOUR DESTINATION CANNOT BE REACHED WITHOUT CROSSING A BLOCKED AREA.");
           return false;
         }
 
@@ -2332,7 +2529,7 @@ async function init(mapDataOptions: TGetMapDataOptions) {
               activeInstructions = [];
               hideInstructionBanner();
               hideRouteSummary();
-              alert("NO SAFE ROUTE AVAILABLE — YOUR STARTING LOCATION IS INSIDE A BLOCKED AREA.");
+              if (!suppressRouteAlert) alert("NO SAFE ROUTE AVAILABLE — YOUR STARTING LOCATION IS INSIDE A BLOCKED AREA.");
               return false;
             }
             const endFlMatch = !endFloorId || h.floorId === "all" || h.floorId === endFloorId;
@@ -2342,7 +2539,7 @@ async function init(mapDataOptions: TGetMapDataOptions) {
               activeInstructions = [];
               hideInstructionBanner();
               hideRouteSummary();
-              alert("NO SAFE ROUTE AVAILABLE — YOUR DESTINATION CANNOT BE REACHED WITHOUT CROSSING A BLOCKED AREA.");
+              if (!suppressRouteAlert) alert("NO SAFE ROUTE AVAILABLE — YOUR DESTINATION CANNOT BE REACHED WITHOUT CROSSING A BLOCKED AREA.");
               return false;
             }
           }
@@ -2352,10 +2549,11 @@ async function init(mapDataOptions: TGetMapDataOptions) {
         const zones = isInterBuilding
           ? hazardStore.getMappedinZones(mapData)
           : hazardStore.getMappedinZones(mapData, sBuilding);
+        const dirOpts = buildDirectionOptions(mapData, zones, safeRouteService.getAccessMode());
 
         let directions =
-          zones.length > 0
-            ? mapData.getDirections(start, end, { zones })
+          dirOpts
+            ? mapData.getDirections(start, end, dirOpts)
             : mapData.getDirections(start, end);
 
         // Fallback: If routing directly to door failed, try door.center coordinate
@@ -2363,8 +2561,8 @@ async function init(mapDataOptions: TGetMapDataOptions) {
           const navStart = (start as any).center || start;
           const navEnd = (end as any).center || end;
           directions =
-            zones.length > 0
-              ? mapData.getDirections(navStart, navEnd, { zones })
+            dirOpts
+              ? mapData.getDirections(navStart, navEnd, dirOpts)
               : mapData.getDirections(navStart, navEnd);
         }
 
@@ -2407,11 +2605,11 @@ async function init(mapDataOptions: TGetMapDataOptions) {
             statusEl.innerHTML = `⛔ <b>No Safe Route:</b> Paths from selected entrance to victim cross active red-zone hazards. Please select an alternate entrance.`;
           }
           if (unconstrained && zones.length > 0) {
-            alert("NO SAFE ROUTE AVAILABLE — YOUR DESTINATION CANNOT BE REACHED WITHOUT CROSSING A BLOCKED AREA.");
+            if (!suppressRouteAlert) alert("NO SAFE ROUTE AVAILABLE — YOUR DESTINATION CANNOT BE REACHED WITHOUT CROSSING A BLOCKED AREA.");
           } else if (!unconstrained) {
             alert("A continuous route between these locations is currently unavailable in the venue network.");
           } else {
-            alert("NO SAFE ROUTE AVAILABLE — YOUR DESTINATION CANNOT BE REACHED WITHOUT CROSSING A BLOCKED AREA.");
+            if (!suppressRouteAlert) alert("NO SAFE ROUTE AVAILABLE — YOUR DESTINATION CANNOT BE REACHED WITHOUT CROSSING A BLOCKED AREA.");
           }
           return false;
         }
@@ -2700,6 +2898,69 @@ async function init(mapDataOptions: TGetMapDataOptions) {
   // (calls it first, then adds its own bit) rather than replacing it.
   // =========================================================================
 
+  // ------------------ CONSOLIDATED QUICK TOOLS DOCK (DECLUTTERED RIGHT RAIL) ------------------
+  function getOrCreateToolsPopover(): { toggleBtn: HTMLButtonElement; popover: HTMLDivElement } {
+    let popover = document.getElementById("crqToolsPopover") as HTMLDivElement | null;
+    if (!popover) {
+      popover = document.createElement("div");
+      popover.id = "crqToolsPopover";
+      document.body.appendChild(popover);
+    }
+    let toggleBtn = document.getElementById("crqToolsToggleBtn") as HTMLButtonElement | null;
+    if (!toggleBtn) {
+      toggleBtn = document.createElement("button");
+      toggleBtn.id = "crqToolsToggleBtn";
+      toggleBtn.type = "button";
+      toggleBtn.textContent = "⚙️";
+      toggleBtn.title = "Map Tools (Theme, Voice, Share Link, View, Room QR)";
+      toggleBtn.style.position = "fixed";
+      toggleBtn.style.bottom = "76px";
+      toggleBtn.style.right = "16px";
+      toggleBtn.style.width = "44px";
+      toggleBtn.style.height = "44px";
+      toggleBtn.style.borderRadius = "50%";
+      toggleBtn.style.border = "1px solid rgba(255,255,255,0.18)";
+      toggleBtn.style.background = "rgba(15, 23, 42, 0.88)";
+      toggleBtn.style.color = "#fff";
+      toggleBtn.style.fontSize = "19px";
+      toggleBtn.style.display = "flex";
+      toggleBtn.style.alignItems = "center";
+      toggleBtn.style.justifyContent = "center";
+      toggleBtn.style.cursor = "pointer";
+      toggleBtn.style.boxShadow = "0 2px 10px rgba(0,0,0,0.35)";
+      toggleBtn.style.zIndex = "9997";
+      document.body.appendChild(toggleBtn);
+      toggleBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        popover!.classList.toggle("open");
+      });
+      document.addEventListener("click", (e) => {
+        if (popover && !popover.contains(e.target as Node) && e.target !== toggleBtn) {
+          popover.classList.remove("open");
+        }
+      });
+    }
+    return { toggleBtn, popover };
+  }
+
+  function styleUtilityPopoverButton(btn: HTMLButtonElement) {
+    btn.style.position = "static";
+    btn.style.width = "38px";
+    btn.style.height = "38px";
+    btn.style.borderRadius = "50%";
+    btn.style.border = "none";
+    btn.style.background = "rgba(255,255,255,0.12)";
+    btn.style.color = "#fff";
+    btn.style.fontSize = "17px";
+    btn.style.display = "flex";
+    btn.style.alignItems = "center";
+    btn.style.justifyContent = "center";
+    btn.style.cursor = "pointer";
+    btn.style.flexShrink = "0";
+  }
+
+  const toolsDock = getOrCreateToolsPopover();
+
   // ------------------ DARK MODE TOGGLE ------------------
   const DARK_MODE_STORAGE_KEY = "bluedot-dark-mode";
 
@@ -2735,23 +2996,8 @@ async function init(mapDataOptions: TGetMapDataOptions) {
   if (!darkModeButton) {
     darkModeButton = document.createElement("button");
     darkModeButton.id = "darkModeButton";
-    darkModeButton.style.position = "fixed";
-    darkModeButton.style.top = "16px";
-    darkModeButton.style.right = "64px"; // left of the existing mute button
-    darkModeButton.style.width = "40px";
-    darkModeButton.style.height = "40px";
-    darkModeButton.style.borderRadius = "50%";
-    darkModeButton.style.border = "none";
-    darkModeButton.style.background = "rgba(20,20,20,0.85)";
-    darkModeButton.style.color = "#fff";
-    darkModeButton.style.fontSize = "18px";
-    darkModeButton.style.display = "flex";
-    darkModeButton.style.alignItems = "center";
-    darkModeButton.style.justifyContent = "center";
-    darkModeButton.style.cursor = "pointer";
-    darkModeButton.style.boxShadow = "0 2px 8px rgba(0,0,0,0.35)";
-    darkModeButton.style.zIndex = "9999";
-    document.body.appendChild(darkModeButton);
+    styleUtilityPopoverButton(darkModeButton);
+    toolsDock.popover.appendChild(darkModeButton);
   }
 
   darkModeButton.addEventListener("click", () => {
@@ -2789,23 +3035,8 @@ async function init(mapDataOptions: TGetMapDataOptions) {
     shareButton.id = "shareButton";
     shareButton.textContent = "🔗";
     shareButton.title = "Copy shareable route link";
-    shareButton.style.position = "fixed";
-    shareButton.style.bottom = "128px";
-    shareButton.style.right = "16px";
-    shareButton.style.width = "44px";
-    shareButton.style.height = "44px";
-    shareButton.style.borderRadius = "50%";
-    shareButton.style.border = "none";
-    shareButton.style.background = "rgba(20,20,20,0.85)";
-    shareButton.style.color = "#fff";
-    shareButton.style.fontSize = "18px";
-    shareButton.style.display = "flex";
-    shareButton.style.alignItems = "center";
-    shareButton.style.justifyContent = "center";
-    shareButton.style.cursor = "pointer";
-    shareButton.style.boxShadow = "0 2px 8px rgba(0,0,0,0.35)";
-    shareButton.style.zIndex = "9997";
-    document.body.appendChild(shareButton);
+    styleUtilityPopoverButton(shareButton);
+    toolsDock.popover.appendChild(shareButton);
   }
 
   shareButton.addEventListener("click", async () => {
@@ -2826,7 +3057,248 @@ async function init(mapDataOptions: TGetMapDataOptions) {
     }
   });
 
+  // ------------------ ROOM QR CHECK-IN MODAL & ROUTE PREFERENCE ------------------
+  async function openRoomQrModal(): Promise<void> {
+    const spaceId = startSpaceSelector.value || endSpaceSelector.value;
+    if (!spaceId) {
+      showToast("Pick a Start room first to generate its QR check-in code.");
+      setTimeout(hideToast, 2200);
+      return;
+    }
+    const targetObj: any = mapData.getById("door", spaceId) || mapData.getById("space", spaceId);
+    const roomName = targetObj?.name || spaceId;
+    const qrUrlObj = new URL(window.location.href);
+    qrUrlObj.search = "";
+    qrUrlObj.searchParams.set("start", spaceId);
+    const qrUrl = qrUrlObj.toString();
+
+    let qrDataUrl = "";
+    try {
+      qrDataUrl = await QRCode.toDataURL(qrUrl, { width: 220, margin: 1 });
+    } catch {
+      qrDataUrl = "";
+    }
+
+    let modal = document.getElementById("crqQrModal") as HTMLDivElement | null;
+    if (!modal) {
+      modal = document.createElement("div");
+      modal.id = "crqQrModal";
+      Object.assign(modal.style, {
+        position: "fixed",
+        inset: "0",
+        background: "rgba(15, 23, 42, 0.65)",
+        backdropFilter: "blur(4px)",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        zIndex: "10004",
+        padding: "16px",
+      });
+      document.body.appendChild(modal);
+    }
+
+    modal.innerHTML = `
+      <div style="background:#fff; color:#0f172a; border-radius:16px; max-width:360px; width:100%; padding:18px; text-align:center; box-shadow:0 12px 36px rgba(0,0,0,0.3);">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+          <div style="font-weight:800; font-size:15px;">📱 Room QR Check-In</div>
+          <button id="crqQrCloseBtn" type="button" style="border:none; background:#f1f5f9; border-radius:50%; width:28px; height:28px; cursor:pointer; font-weight:700;">✕</button>
+        </div>
+        <div style="font-size:12px; color:#475569; margin-bottom:10px;">Scan outside <b>${roomName}</b> to auto-set Start location on any phone:</div>
+        ${qrDataUrl ? `<img src="${qrDataUrl}" alt="QR Code for ${roomName}" style="width:200px; height:200px; border:1px solid #e2e8f0; border-radius:10px; padding:6px; background:#fff;" />` : ""}
+        <input id="crqQrUrlField" type="text" readonly value="${qrUrl}" style="width:100%; margin:10px 0; padding:7px; font-size:11px; border:1px solid #cbd5e1; border-radius:6px; background:#f8fafc;" />
+        <div style="display:flex; gap:8px;">
+          <button id="crqQrCopyBtn" type="button" style="flex:1; background:#1a73e8; color:#fff; border:none; border-radius:8px; padding:9px; font-weight:700; cursor:pointer;">📋 Copy Link</button>
+          <button id="crqQrPrintBtn" type="button" style="flex:1; background:#f1f5f9; color:#0f172a; border:1px solid #cbd5e1; border-radius:8px; padding:9px; font-weight:700; cursor:pointer;">🖨️ Print</button>
+        </div>
+      </div>
+    `;
+    modal.style.display = "flex";
+    modal.querySelector("#crqQrCloseBtn")?.addEventListener("click", () => {
+      modal!.style.display = "none";
+    });
+    modal.addEventListener("click", (e) => {
+      if (e.target === modal) modal!.style.display = "none";
+    });
+    modal.querySelector("#crqQrCopyBtn")?.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(qrUrl);
+        showToast("📱 Room QR check-in link copied!");
+        setTimeout(hideToast, 2000);
+      } catch {
+        (modal!.querySelector("#crqQrUrlField") as HTMLInputElement | null)?.select();
+      }
+    });
+    modal.querySelector("#crqQrPrintBtn")?.addEventListener("click", () => {
+      window.print();
+    });
+  }
+
+  let qrQuickBtn = document.getElementById("crqQrQuickBtn") as HTMLButtonElement | null;
+  if (!qrQuickBtn) {
+    qrQuickBtn = document.createElement("button");
+    qrQuickBtn.id = "crqQrQuickBtn";
+    qrQuickBtn.type = "button";
+    qrQuickBtn.textContent = "📱";
+    qrQuickBtn.title = "Generate Room QR Check-In Code";
+    styleUtilityPopoverButton(qrQuickBtn);
+    toolsDock.popover.appendChild(qrQuickBtn);
+    qrQuickBtn.addEventListener("click", () => {
+      toolsDock.popover.classList.remove("open");
+      openRoomQrModal();
+    });
+  }
+
+  const sidebarQrBtn = document.getElementById("btnOpenRoomQrModal");
+  if (sidebarQrBtn) {
+    sidebarQrBtn.addEventListener("click", () => openRoomQrModal());
+  }
+
+  const accessBtns = document.querySelectorAll<HTMLButtonElement>("#routeAccessModeRow .crq-access-btn");
+  accessBtns.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const mode = (btn.getAttribute("data-access-mode") || "standard") as RouteAccessMode;
+      safeRouteService.setAccessMode(mode);
+      accessBtns.forEach((b) => b.classList.toggle("active", b === btn));
+      const modeMsg =
+        mode === "accessible"
+          ? "♿ Step-free elevator/ramp route mode active."
+          : mode === "stairs_only"
+          ? "🪜 Fire safety stairs-only mode active (avoiding elevators)."
+          : "🚶 Standard route mode active.";
+      showToast(modeMsg);
+      setTimeout(hideToast, 2200);
+      if (startSpaceSelector.value && endSpaceSelector.value && startSpaceSelector.value !== endSpaceSelector.value) {
+        executeRouteGeneration(true);
+      }
+    });
+  });
+
   // ------------------ SOS RESCUE BROADCAST & INCIDENT SHARING ------------------
+  async function broadcastSosFromCurrentLocation(customNotes?: string): Promise<{
+    ok: boolean;
+    incidentId: string;
+    locationName: string;
+    buildingName: string;
+    emailStatus: string;
+  }> {
+    let spaceId = startSpaceSelector.value;
+    if (!spaceId) {
+      const building =
+        CONFIGURED_BUILDINGS.find(
+          (b) =>
+            hazardStore.normalizeBuildingId(b.id) ===
+            hazardStore.normalizeBuildingId(currentStartBuildingId)
+        ) || CONFIGURED_BUILDINGS[0];
+      spaceId = building.defaultStartSpaceId;
+      startSpaceSelector.value = spaceId;
+      if (startTomSelect && typeof startTomSelect.setValue === "function") {
+        startTomSelect.setValue(spaceId);
+      }
+    }
+
+    const victimSpace =
+      (mapData.getById("door", spaceId) as any) ||
+      mapData.getById("space", spaceId);
+    const locName = victimSpace?.name || spaceId;
+    const bId = currentStartBuildingId;
+    const flId =
+      currentStartFloorId ||
+      (typeof victimSpace?.floor === "string" ? victimSpace.floor : victimSpace?.floor?.id) ||
+      "m_c5bac871ab66226c";
+    const bObj = CONFIGURED_BUILDINGS.find(
+      (b) => hazardStore.normalizeBuildingId(b.id) === hazardStore.normalizeBuildingId(bId)
+    );
+    const activeHazards = hazardStore.getActiveHazards();
+
+    const snapshot = incidentService.createEmergencySnapshot({
+      victimSpaceId: spaceId,
+      victimLocationName: locName,
+      buildingId: bId,
+      buildingName: bObj?.name,
+      floorId: flId,
+      victimCoordinates: victimSpace?.center,
+      hazards: activeHazards,
+    });
+
+    const sosData = incidentService.encodeSnapshot(snapshot);
+
+    const url = new URL(window.location.href);
+    url.search = "";
+    url.searchParams.set("meet", spaceId);
+    url.searchParams.set("sos", "true");
+    url.searchParams.set("b", bId);
+    url.searchParams.set("fl", flId);
+    url.searchParams.set("inc", snapshot.incidentId);
+    url.searchParams.set("sosData", sosData);
+    const sosUrl = url.toString();
+
+    incidentService.createIncident({
+      reportedLocation: `${locName} (${bObj?.shortName || "SOS Beacon"})`,
+      locationSpaceId: spaceId,
+      incidentType: "sos",
+      severity: "critical",
+      notes:
+        customNotes ||
+        `Emergency SOS distress beacon broadcasted by user (${activeHazards.length} active red-zone restrictions synchronized).`,
+    });
+
+    // Synchronize via backend API if available
+    incidentService.syncWithBackend(snapshot.incidentId, snapshot);
+
+    // Immediately activate emergency mode and open SOS Hub!
+    emergencyPanel.setEmergencyMode(true);
+    emergencyPanel.expand();
+    emergencyPanel.showIncidentDashboard();
+    emergencyPanel.updateEmailDeliveryStatus({ status: "sending" });
+
+    // Automatically dispatch email notification to configured rescuer
+    const emailPromise = incidentService
+      .sendSosEmailNotification({
+        incidentId: snapshot.incidentId,
+        sosUrl,
+        victimLocation: locName,
+        victimBuilding: bObj?.name || "Campus Building",
+        victimFloor: typeof flId === "string" ? flId : "Level 1",
+        victimCoordinates: victimSpace?.center
+          ? { latitude: victimSpace.center.latitude, longitude: victimSpace.center.longitude }
+          : undefined,
+        timeReported: new Date().toLocaleTimeString(),
+        hazardsCount: activeHazards.length,
+      })
+      .then((result) => {
+        emergencyPanel.updateEmailDeliveryStatus(result);
+        if (result.status === "sent") {
+          showToast("✅ Emergency SOS alert email sent successfully to rescuer!");
+        } else if (result.status === "not_configured") {
+          showToast("⚠️ SOS created. Email is not configured; copy the SOS link manually.");
+        } else if (result.status === "already_sent") {
+          // No duplicate toast needed
+        } else {
+          showToast("⚠️ SOS created, but email delivery failed. Please copy the SOS link manually.");
+        }
+        return result.status;
+      });
+
+    try {
+      await navigator.clipboard.writeText(sosUrl);
+      showToast("🆘 SOS Link copied! Opening Emergency Safety Hub...");
+      setTimeout(hideToast, 2500);
+    } catch {
+      if (!customNotes) {
+        window.prompt("Copy Emergency SOS Link:", sosUrl);
+      }
+    }
+
+    const emailStatus = await emailPromise;
+    return {
+      ok: true,
+      incidentId: snapshot.incidentId,
+      locationName: locName,
+      buildingName: bObj?.name || "Campus Building",
+      emailStatus,
+    };
+  }
+
   let sosButton = document.getElementById(
     "sosButton"
   ) as HTMLButtonElement | null;
@@ -2837,7 +3309,7 @@ async function init(mapDataOptions: TGetMapDataOptions) {
     sosButton.textContent = "🆘";
     sosButton.title = "Broadcast Emergency SOS link to rescue responders";
     sosButton.style.position = "fixed";
-    sosButton.style.bottom = "180px";
+    sosButton.style.bottom = "130px";
     sosButton.style.right = "16px";
     sosButton.style.width = "44px";
     sosButton.style.height = "44px";
@@ -2854,100 +3326,8 @@ async function init(mapDataOptions: TGetMapDataOptions) {
     sosButton.style.zIndex = "9997";
     document.body.appendChild(sosButton);
 
-    sosButton.addEventListener("click", async () => {
-      let spaceId = startSpaceSelector.value;
-      if (!spaceId) {
-        const building =
-          CONFIGURED_BUILDINGS.find(
-            (b) =>
-              hazardStore.normalizeBuildingId(b.id) ===
-              hazardStore.normalizeBuildingId(currentStartBuildingId)
-          ) || CONFIGURED_BUILDINGS[0];
-        spaceId = building.defaultStartSpaceId;
-        startSpaceSelector.value = spaceId;
-        if (startTomSelect && typeof startTomSelect.setValue === "function") {
-          startTomSelect.setValue(spaceId);
-        }
-      }
-
-      const victimSpace =
-        (mapData.getById("door", spaceId) as any) ||
-        mapData.getById("space", spaceId);
-      const locName = victimSpace?.name || spaceId;
-      const bId = currentStartBuildingId;
-      const flId = currentStartFloorId || (typeof victimSpace?.floor === "string" ? victimSpace.floor : victimSpace?.floor?.id) || "m_c5bac871ab66226c";
-      const bObj = CONFIGURED_BUILDINGS.find(b => hazardStore.normalizeBuildingId(b.id) === hazardStore.normalizeBuildingId(bId));
-      const activeHazards = hazardStore.getActiveHazards();
-
-      const snapshot = incidentService.createEmergencySnapshot({
-        victimSpaceId: spaceId,
-        victimLocationName: locName,
-        buildingId: bId,
-        buildingName: bObj?.name,
-        floorId: flId,
-        victimCoordinates: victimSpace?.center,
-        hazards: activeHazards,
-      });
-
-      const sosData = incidentService.encodeSnapshot(snapshot);
-
-      const url = new URL(window.location.href);
-      url.search = "";
-      url.searchParams.set("meet", spaceId);
-      url.searchParams.set("sos", "true");
-      url.searchParams.set("b", bId);
-      url.searchParams.set("fl", flId);
-      url.searchParams.set("inc", snapshot.incidentId);
-      url.searchParams.set("sosData", sosData);
-      const sosUrl = url.toString();
-
-      incidentService.createIncident({
-        reportedLocation: `${locName} (${bObj?.shortName || "SOS Beacon"})`,
-        locationSpaceId: spaceId,
-        incidentType: "sos",
-        severity: "critical",
-        notes: `Emergency SOS distress beacon broadcasted by user (${activeHazards.length} active red-zone restrictions synchronized).`,
-      });
-
-      // Synchronize via backend API if available
-      incidentService.syncWithBackend(snapshot.incidentId, snapshot);
-
-      // Immediately activate emergency mode and open SOS Hub!
-      emergencyPanel.setEmergencyMode(true);
-      emergencyPanel.expand();
-      emergencyPanel.showIncidentDashboard();
-      emergencyPanel.updateEmailDeliveryStatus({ status: "sending" });
-
-      // Automatically dispatch email notification to configured rescuer
-      incidentService.sendSosEmailNotification({
-        incidentId: snapshot.incidentId,
-        sosUrl,
-        victimLocation: locName,
-        victimBuilding: bObj?.name || "Campus Building",
-        victimFloor: typeof flId === "string" ? flId : "Level 1",
-        victimCoordinates: victimSpace?.center ? { latitude: victimSpace.center.latitude, longitude: victimSpace.center.longitude } : undefined,
-        timeReported: new Date().toLocaleTimeString(),
-        hazardsCount: activeHazards.length,
-      }).then((result) => {
-        emergencyPanel.updateEmailDeliveryStatus(result);
-        if (result.status === "sent") {
-          showToast("✅ Emergency SOS alert email sent successfully to rescuer!");
-        } else if (result.status === "not_configured") {
-          showToast("⚠️ SOS created. Email is not configured; copy the SOS link manually.");
-        } else if (result.status === "already_sent") {
-          // No duplicate toast needed
-        } else {
-          showToast("⚠️ SOS created, but email delivery failed. Please copy the SOS link manually.");
-        }
-      });
-
-      try {
-        await navigator.clipboard.writeText(sosUrl);
-        showToast("🆘 SOS Link copied! Opening Emergency Safety Hub...");
-        setTimeout(hideToast, 2500);
-      } catch {
-        window.prompt("Copy Emergency SOS Link:", sosUrl);
-      }
+    sosButton.addEventListener("click", () => {
+      broadcastSosFromCurrentLocation();
     });
   }
 
@@ -3240,6 +3620,7 @@ async function init(mapDataOptions: TGetMapDataOptions) {
   function loadSharedMeetLinkFromUrl() {
     const params = new URLSearchParams(window.location.search);
     const isSos = params.get("sos") === "true";
+    const qrStartParam = params.get("start");
     const meetSpaceId = params.get("victim") || params.get("meet");
     const sosData = params.get("sosData");
     const incId = params.get("inc");
@@ -3365,6 +3746,50 @@ async function init(mapDataOptions: TGetMapDataOptions) {
         return;
       } else {
         showToast("⚠️ Missing or invalid emergency incident data in link.");
+      }
+    }
+
+    if (qrStartParam && !meetSpaceId) {
+      const q = qrStartParam.trim().toLowerCase();
+      const allSpaces = mapData.getByType("space") as any[];
+      const startTarget: any =
+        mapData.getById("door", qrStartParam) ||
+        mapData.getById("space", qrStartParam) ||
+        allSpaces.find((s) => (s.name || "").toLowerCase() === q) ||
+        allSpaces.find((s) => (s.name || "").toLowerCase().includes(q));
+      if (startTarget) {
+        const sFlId = typeof startTarget.floor === "string" ? startTarget.floor : startTarget.floor?.id;
+        let sB = CONFIGURED_BUILDINGS[0];
+        if (sFlId) {
+          for (const b of CONFIGURED_BUILDINGS) {
+            if (b.floors.some((f) => f.id === sFlId) || (b as any).floors?.includes?.(sFlId)) {
+              sB = b;
+              break;
+            }
+          }
+        }
+        switchStartBuilding(sB.id, false);
+        const startFSel = document.getElementById("startFloorSelector") as HTMLSelectElement | null;
+        const startBadge = document.getElementById("startFloorBadge");
+        if (startFSel && sFlId) {
+          currentStartFloorId = populateFloorSelect(startFSel, sB.id, sFlId, startBadge);
+        }
+        if (startTomSelect && typeof (startTomSelect as any).updateForBuilding === "function") {
+          (startTomSelect as any).updateForBuilding(sB.id, sFlId || sB.floorId);
+          startTomSelect.addOption({ value: startTarget.id, text: startTarget.name || startTarget.id });
+          startTomSelect.setValue(startTarget.id);
+        }
+        startSpaceSelector.value = startTarget.id;
+        onStartSpaceChange({ target: { value: startTarget.id } });
+        if (sFlId) mapView.setFloor(sFlId);
+        try {
+          if (typeof mapView.Camera.focusOn === "function") {
+            mapView.Camera.focusOn(startTarget, { minZoomLevel: 19, pitch: 45 });
+          }
+        } catch {}
+        showToast(`📱 Checked in at ${startTarget.name || startTarget.id} via QR! Pick a destination or Nearest Exit.`);
+        setTimeout(hideToast, 4500);
+        return;
       }
     }
 
@@ -3969,6 +4394,7 @@ async function init(mapDataOptions: TGetMapDataOptions) {
         const end = mapData.getById("door", endSpaceSelector.value) || mapData.getById("space", endSpaceSelector.value);
         const start = mapData.getById("door", startSpaceSelector.value) || mapData.getById("space", startSpaceSelector.value);
         const zones = hazardStore.getMappedinZones(mapData, currentNavBuildingId);
+        const dirOpts = buildDirectionOptions(mapData, zones, safeRouteService.getAccessMode());
 
         let newDirections = null;
         if (end && !isDestBlocked) {
@@ -3979,13 +4405,13 @@ async function init(mapDataOptions: TGetMapDataOptions) {
                 currentPos.longitude,
                 mapData.getById("floor", currentPos.floorOrFloorId || (currentPos as any).floorId)
               );
-              newDirections = mapData.getDirections(startNav, end, { zones });
+              newDirections = dirOpts ? mapData.getDirections(startNav, end, dirOpts) : mapData.getDirections(startNav, end);
             } else if (start && !isStartBlocked) {
-              newDirections = mapData.getDirections(start, end, { zones });
+              newDirections = dirOpts ? mapData.getDirections(start, end, dirOpts) : mapData.getDirections(start, end);
               if (!newDirections) {
                 const navStart = (start as any).center || start;
                 const navEnd = (end as any).center || end;
-                newDirections = mapData.getDirections(navStart, navEnd, { zones });
+                newDirections = dirOpts ? mapData.getDirections(navStart, navEnd, dirOpts) : mapData.getDirections(navStart, navEnd);
               }
             }
           } catch {
@@ -4020,7 +4446,7 @@ async function init(mapDataOptions: TGetMapDataOptions) {
           const directionsListEl = document.getElementById("directionsList");
           if (directionsListEl) directionsListEl.innerHTML = "";
           speakInstruction("No safe route available. Stop navigation immediately.");
-          alert("NO SAFE ROUTE AVAILABLE — YOUR DESTINATION CANNOT BE REACHED WITHOUT CROSSING A BLOCKED AREA.");
+          if (!suppressRouteAlert) alert("NO SAFE ROUTE AVAILABLE — YOUR DESTINATION CANNOT BE REACHED WITHOUT CROSSING A BLOCKED AREA.");
         }
       }
     }
@@ -4104,6 +4530,12 @@ async function init(mapDataOptions: TGetMapDataOptions) {
       const exit =
         exitRegistry.getByDoorId(targetId) ||
         exitRegistry.getBySpaceId(targetId);
+      if (exit?.buildingId) {
+        switchDestBuilding(exit.buildingId, true);
+      }
+      if (exit?.floorId) {
+        switchDestFloor(exit.floorId);
+      }
       const displayName = exit
         ? `${exit.type === "entrance" ? "🚪" : "🚨"} ${exit.name}`
         : door
@@ -4199,6 +4631,484 @@ async function init(mapDataOptions: TGetMapDataOptions) {
 
   // Load verified Emergency SOS link after default selectors initialize
   loadSharedMeetLinkFromUrl();
+
+  // Save compact Offline Campus Safety Snapshot & enable automatic queued SOS sync when back online
+  try {
+    const spacesSnapshot = (mapData.getByType("space") as any[])
+      .filter((sp) => sp?.center && sp?.name)
+      .map((sp) => {
+        const flId = typeof sp.floor === "string" ? sp.floor : sp.floor?.id || "";
+        const flObj = mapData.getById("floor", flId) as any;
+        const bMatch =
+          CONFIGURED_BUILDINGS.find(
+            (b) => b.floors.some((f) => f.id === flId) || (b as any).floors?.includes?.(flId)
+          ) || CONFIGURED_BUILDINGS[0];
+        return {
+          id: sp.id,
+          name: sp.name,
+          buildingId: bMatch.id,
+          floorId: flId,
+          floorLabel: flObj?.name || bMatch.floorName || "Level 1",
+          lat: sp.center.latitude,
+          lng: sp.center.longitude,
+        };
+      });
+    const exitsSnapshot = exitRegistry.getAll().map((ex) => {
+      const target: any = mapData.getById("door", ex.doorId) || (ex.spaceId ? mapData.getById("space", ex.spaceId) : null);
+      return {
+        id: ex.doorId || ex.id,
+        name: ex.name,
+        buildingId: ex.buildingId,
+        floorId: ex.floorId || "",
+        floorLabel: ex.floorName || "Ground",
+        isEmergencyExit: Boolean(ex.isEmergencyExit),
+        lat: target?.center?.latitude ?? ex.coordinates?.latitude ?? 0,
+        lng: target?.center?.longitude ?? ex.coordinates?.longitude ?? 0,
+      };
+    });
+    saveCampusOfflineSnapshot({
+      savedAt: new Date().toISOString(),
+      buildings: CONFIGURED_BUILDINGS.map((b) => ({
+        id: b.id,
+        name: b.name,
+        shortName: b.shortName,
+        floors: b.floors.map((f) => ({ id: f.id, label: f.name || f.id })),
+      })),
+      spaces: spacesSnapshot,
+      exits: exitsSnapshot.filter((e) => e.lat !== 0 && e.lng !== 0),
+    });
+  } catch {
+    // Non-fatal offline cache snapshot error
+  }
+
+  updateOfflineIndicator();
+  const offlinePillEl = document.getElementById("crqOfflinePill");
+  if (offlinePillEl && !offlinePillEl.dataset.bound) {
+    offlinePillEl.dataset.bound = "1";
+    offlinePillEl.addEventListener("click", () => showOfflineFallbackOverlay("Offline Campus Evacuation & Queued SOS"));
+  }
+  window.addEventListener("offline", () => updateOfflineIndicator());
+  window.addEventListener("campusresq-offline-queue-changed", () => updateOfflineIndicator());
+  window.addEventListener("online", async () => {
+    updateOfflineIndicator();
+    const res = await incidentService.flushPendingSosEmails();
+    updateOfflineIndicator();
+    if (res.flushed > 0) {
+      showToast(`✅ Back online — sent ${res.flushed} queued SOS alert email(s)!`);
+      setTimeout(hideToast, 4000);
+    }
+  });
+
+  // Initialize CampusResQ Talking Face AI Voice Copilot
+  const zoomCameraToSpaces = async (targetSpaces: Space[], opts?: { pitch?: number; minZoomLevel?: number }) => {
+    try {
+      if (targetSpaces.length > 0 && typeof mapView.Camera.focusOn === "function") {
+        isProgrammaticCameraMove = true;
+        const moveToken = ++programmaticMoveToken;
+        await mapView.Camera.focusOn(targetSpaces, {
+          minZoomLevel: opts?.minZoomLevel ?? 18.5,
+          pitch: opts?.pitch ?? 45,
+        });
+        setTimeout(() => {
+          if (moveToken === programmaticMoveToken) isProgrammaticCameraMove = false;
+        }, 700);
+      }
+    } catch {
+      isProgrammaticCameraMove = false;
+    }
+  };
+
+  let lastFocusedSpaceId: string | null = null;
+
+  new CampusResQVoiceAssistant({
+    getVenueSnapshot: () => {
+      const buildings = CONFIGURED_BUILDINGS.map((b) => ({
+        id: b.id,
+        name: b.name,
+        shortName: b.shortName,
+        floors: b.floors || [{ id: b.floorId, name: b.floorName }],
+        defaultStartSpaceId: b.defaultStartSpaceId,
+        defaultEndTargetId: b.defaultEndTargetId,
+      }));
+      const spaces = mapData
+        .getByType("space")
+        .filter((s) => s.name && s.name.trim().length > 0)
+        .map((s) => {
+          const flId = typeof (s as any).floor === "string" ? (s as any).floor : (s as any).floor?.id || "";
+          const bInfo = getBuildingInfo(flId, floorToBuilding);
+          return {
+            id: s.id,
+            name: s.name.trim(),
+            floorId: flId,
+            buildingId: bInfo?.buildingId || currentStartBuildingId,
+          };
+        });
+      for (const ext of exitRegistry.getExteriorEntrances()) {
+        if (ext.spaceId && ext.name) {
+          const exists = spaces.some(
+            (s) => s.id === ext.spaceId && s.name.toLowerCase() === ext.name.toLowerCase()
+          );
+          if (!exists) {
+            spaces.push({
+              id: ext.spaceId,
+              name: ext.name,
+              floorId: ext.floorId,
+              buildingId: ext.buildingId,
+            });
+          }
+        }
+      }
+      return {
+        buildings,
+        spaces,
+        professors,
+        state: {
+          focusedBuildingId: currentStartBuildingId,
+          focusedFloorId: currentStartFloorId,
+          focusedSpaceId: lastFocusedSpaceId || undefined,
+          startBuildingId: currentStartBuildingId,
+          startFloorId: currentStartFloorId,
+          startSpaceId: startSpaceSelector.value,
+          destBuildingId: currentDestBuildingId,
+          destFloorId: currentDestFloorId,
+          destSpaceId: endSpaceSelector.value,
+          rescuerActive: rescuerSession.isActive,
+          isNavigating: fakePositionUpdater.isRunning(),
+          isPaused: fakePositionUpdater.isPaused(),
+        },
+      };
+    },
+    focusBuilding: async (buildingId: string) => {
+      try {
+        await (mapView as any).StackedMaps?.collapse?.();
+      } catch {}
+      switchStartBuilding(buildingId, true);
+      const bObj = CONFIGURED_BUILDINGS.find(
+        (b) => hazardStore.normalizeBuildingId(b.id) === hazardStore.normalizeBuildingId(buildingId)
+      );
+      const bFloorIds = (bObj?.floors || []).map((f) => f.id);
+      const bSpaces = mapData.getByType("space").filter((s) => {
+        const flId = typeof (s as any).floor === "string" ? (s as any).floor : (s as any).floor?.id;
+        return flId && bFloorIds.includes(flId);
+      });
+      await zoomCameraToSpaces(bSpaces, { pitch: 45, minZoomLevel: 18 });
+    },
+    focusSpace: async (spaceId: string) => {
+      lastFocusedSpaceId = spaceId;
+      try {
+        await (mapView as any).StackedMaps?.collapse?.();
+      } catch {}
+      const sp = (mapData.getById("space", spaceId) || mapData.getById("door", spaceId)) as any;
+      if (!sp) return;
+      const flId = typeof sp.floor === "string" ? sp.floor : sp.floor?.id;
+      const bInfo = getBuildingInfo(flId, floorToBuilding);
+      if (bInfo?.buildingId) {
+        switchStartBuilding(bInfo.buildingId, true);
+      }
+      if (flId) {
+        switchStartFloor(flId);
+      }
+      try {
+        deleteSpaceMarker();
+        setSpaceMarker = mapView.Markers.add(
+          sp,
+          `<div style="background:#0f172a;color:#fff;padding:4px 8px;border-radius:6px;font-size:12px;font-weight:700;box-shadow:0 2px 8px rgba(0,0,0,0.3);">📍 ${sp.name || spaceId}</div>`
+        );
+      } catch {}
+      await zoomCameraToSpaces([sp], { pitch: 45, minZoomLevel: 21 });
+    },
+    setFloorView: async (buildingId: string | undefined, floorOrAll: string) => {
+      if (buildingId) {
+        switchStartBuilding(buildingId, true);
+      }
+      const bId = buildingId || currentStartBuildingId;
+      const bObj = CONFIGURED_BUILDINGS.find(
+        (b) => hazardStore.normalizeBuildingId(b.id) === hazardStore.normalizeBuildingId(bId)
+      );
+      const bFloorIds = (bObj?.floors || []).map((f) => f.id);
+
+      if (floorOrAll === "all") {
+        currentStartFloorId = "all";
+        const startFSel = document.getElementById("startFloorSelector") as HTMLSelectElement | null;
+        if (startFSel && Array.from(startFSel.options).some((o) => o.value === "all")) {
+          startFSel.value = "all";
+        }
+        const badge = document.getElementById("startFloorBadge");
+        if (badge) badge.textContent = "All Floors";
+        if (startTomSelect && typeof (startTomSelect as any).updateForBuilding === "function") {
+          (startTomSelect as any).updateForBuilding(bId, "all");
+        }
+        if ((bObj?.floors?.length || 1) > 1) {
+          try {
+            await (mapView as any).StackedMaps?.expand?.({ distanceBetweenFloors: "auto" });
+          } catch {}
+        }
+        const bSpaces = mapData.getByType("space").filter((s) => {
+          const flId = typeof (s as any).floor === "string" ? (s as any).floor : (s as any).floor?.id;
+          return flId && bFloorIds.includes(flId);
+        });
+        await zoomCameraToSpaces(bSpaces, { pitch: 52, minZoomLevel: 17.5 });
+        return;
+      }
+
+      try {
+        await (mapView as any).StackedMaps?.collapse?.();
+      } catch {}
+      switchStartFloor(floorOrAll);
+      const flSpaces = mapData.getByType("space").filter((s) => {
+        const flId = typeof (s as any).floor === "string" ? (s as any).floor : (s as any).floor?.id;
+        return flId === floorOrAll;
+      });
+      await zoomCameraToSpaces(flSpaces, { pitch: 35, minZoomLevel: 19 });
+    },
+    setStartLocation: (buildingId: string | undefined, floorId: string | undefined, spaceId: string) => {
+      if (buildingId) switchStartBuilding(buildingId, true);
+      if (floorId) switchStartFloor(floorId);
+      const sp = mapData.getById("space", spaceId) || mapData.getById("door", spaceId);
+      const name = (sp as any)?.name || spaceId;
+      if (startTomSelect && typeof startTomSelect.addOption === "function") {
+        startTomSelect.addOption({ value: spaceId, text: name });
+        startTomSelect.setValue(spaceId);
+      }
+      startSpaceSelector.value = spaceId;
+      onStartSpaceChange({ target: { value: spaceId } });
+    },
+    setDestinationLocation: (buildingId: string | undefined, floorId: string | undefined, spaceId: string) => {
+      if (buildingId) switchDestBuilding(buildingId, true);
+      if (floorId) switchDestFloor(floorId);
+      const sp = mapData.getById("space", spaceId) || mapData.getById("door", spaceId);
+      const name = (sp as any)?.name || spaceId;
+      if (endTomSelect && typeof endTomSelect.addOption === "function") {
+        endTomSelect.addOption({ value: spaceId, text: name });
+        endTomSelect.setValue(spaceId);
+      }
+      endSpaceSelector.value = spaceId;
+      onEndSpaceChange({ target: { value: spaceId } });
+      updateFavoriteButtonState();
+    },
+    generateAndStartNavigation: async (autoStartWalk: boolean) => {
+      if (!startSpaceSelector.value && lastFocusedSpaceId && lastFocusedSpaceId !== endSpaceSelector.value) {
+        const sp = mapData.getById("space", lastFocusedSpaceId) || mapData.getById("door", lastFocusedSpaceId);
+        const flId = sp ? (typeof (sp as any).floor === "string" ? (sp as any).floor : (sp as any).floor?.id) : undefined;
+        const bInfo = getBuildingInfo(flId, floorToBuilding);
+        if (bInfo?.buildingId) switchStartBuilding(bInfo.buildingId, true);
+        if (flId) switchStartFloor(flId);
+        if (startTomSelect && typeof startTomSelect.addOption === "function") {
+          startTomSelect.addOption({ value: lastFocusedSpaceId, text: (sp as any)?.name || lastFocusedSpaceId });
+          startTomSelect.setValue(lastFocusedSpaceId);
+        }
+        startSpaceSelector.value = lastFocusedSpaceId;
+        onStartSpaceChange({ target: { value: lastFocusedSpaceId } });
+      }
+      if (!startSpaceSelector.value) {
+        return {
+          ok: false,
+          needsStart: true,
+          error: "Where are you starting from?",
+        };
+      }
+      if (startSpaceSelector.value === endSpaceSelector.value) {
+        return {
+          ok: false,
+          error: "You are already at that location.",
+        };
+      }
+
+      deferFirstNavSpeech = !autoStartWalk;
+      let ok = false;
+      try {
+        ok = executeRouteGeneration({ suppressAlert: true });
+      } finally {
+        deferFirstNavSpeech = false;
+        suppressRouteAlert = false;
+      }
+      if (!ok) {
+        const hasHazards = hazardStore.getActiveHazards().length > 0;
+        return {
+          ok: false,
+          error: hasHazards
+            ? "No safe route available; active hazards block the path."
+            : "No connected path found between those rooms.",
+        };
+      }
+      if (autoStartWalk && typeof (window as any).startNavigation === "function") {
+        hideRouteSummary();
+        (window as any).startNavigation();
+      }
+      const summaryEl = document.getElementById("route-summary-overlay");
+      const summaryParts = summaryEl
+        ? Array.from(summaryEl.querySelectorAll(".route-summary-info > div")).map((d) => d.textContent?.trim()).filter(Boolean)
+        : [];
+      const summaryText = summaryParts.join(" · ");
+      return { ok: true, summary: summaryText || undefined };
+    },
+    startPreparedWalk: () => {
+      if (typeof (window as any).startNavigation === "function") {
+        hideRouteSummary();
+        (window as any).startNavigation();
+        if (activeInstructions.length > 0 && !spokenSteps.has(activeInstructions[0].id)) {
+          speakInstruction(activeInstructions[0].instruction);
+          spokenSteps.add(activeInstructions[0].id);
+        }
+      }
+    },
+    pauseNavigation: () => {
+      if (fakePositionUpdater.isRunning()) {
+        fakePositionUpdater.pause();
+        if (typeof window !== "undefined" && "speechSynthesis" in window) {
+          window.speechSynthesis.cancel();
+        }
+        showInstructionBanner(
+          "⏸️ Navigation paused",
+          "Say 'Friday, proceed' to continue from here"
+        );
+        return true;
+      }
+      return fakePositionUpdater.isPaused();
+    },
+    resumeNavigation: () => {
+      if (fakePositionUpdater.isPaused()) {
+        fakePositionUpdater.resume();
+        const currentStepText =
+          activeInstructions[0]?.instruction || "Navigation resumed";
+        const upcomingText = activeInstructions[1]?.instruction;
+        showInstructionBanner(currentStepText, upcomingText);
+        return true;
+      }
+      if (
+        typeof (window as any).startNavigation === "function" &&
+        Array.isArray((window as any).positions) &&
+        (window as any).positions.length > 0
+      ) {
+        hideRouteSummary();
+        (window as any).startNavigation();
+        return true;
+      }
+      return false;
+    },
+    stopNavigation: () => {
+      if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        window.speechSynthesis.cancel();
+      }
+      if (typeof (window as any).cancelNavigation === "function") {
+        (window as any).cancelNavigation();
+      }
+      hideRouteSummary();
+      hideInstructionBanner();
+      hideToast();
+      mapView.Navigation.clear();
+
+      // Clear start/destination room highlights while preserving red hazard zones
+      if (previousColouredStart && mapView) {
+        if (hazardStore.isLocationBlocked(previousColouredStart.id, currentNavBuildingId)) {
+          mapView.updateState(previousColouredStart, { color: "#d93025" });
+        } else {
+          mapView.updateState(previousColouredStart, { color: "initial" });
+        }
+        previousColouredStart = undefined;
+      }
+      if (previousColouredEnd && mapView) {
+        if (hazardStore.isLocationBlocked(previousColouredEnd.id, currentNavBuildingId)) {
+          mapView.updateState(previousColouredEnd, { color: "#d93025" });
+        } else {
+          mapView.updateState(previousColouredEnd, { color: "initial" });
+        }
+        previousColouredEnd = undefined;
+      }
+
+      mapView.Markers.removeAll();
+      if (startTomSelect && typeof startTomSelect.clear === "function") {
+        try { startTomSelect.clear(); } catch {}
+      }
+      if (startSpaceSelector) startSpaceSelector.value = "";
+      if (!rescuerSession.isActive) {
+        if (endTomSelect && typeof endTomSelect.clear === "function") {
+          try { endTomSelect.clear(); } catch {}
+        }
+        if (endSpaceSelector) endSpaceSelector.value = "";
+      } else if (rescuerSession.victimCoordinates && mapView?.Markers) {
+        try {
+          mapView.Markers.add(
+            rescuerSession.victimCoordinates,
+            `<div style="font-size: 13px; font-weight: 800; background: #dc2626; color: #fff; padding: 4px 8px; border-radius: 6px; box-shadow: 0 2px 8px rgba(220,38,38,0.5); border: 2px solid #fff;">🚨 SOS VICTIM: ${rescuerSession.victimName}</div>`
+          );
+        } catch {}
+      }
+      if (emergencyPanel) {
+        emergencyPanel.renderMapMarkers();
+      }
+    },
+    findNearestSafeExit: async (autoStartWalk = false) => {
+      if (!startSpaceSelector.value && lastFocusedSpaceId) {
+        const sp =
+          mapData.getById("space", lastFocusedSpaceId) ||
+          mapData.getById("door", lastFocusedSpaceId);
+        const flId = sp
+          ? typeof (sp as any).floor === "string"
+            ? (sp as any).floor
+            : (sp as any).floor?.id
+          : undefined;
+        const bInfo = getBuildingInfo(flId, floorToBuilding);
+        if (bInfo?.buildingId) switchStartBuilding(bInfo.buildingId, true);
+        if (flId) switchStartFloor(flId);
+        if (startTomSelect && typeof startTomSelect.addOption === "function") {
+          startTomSelect.addOption({
+            value: lastFocusedSpaceId,
+            text: (sp as any)?.name || lastFocusedSpaceId,
+          });
+          startTomSelect.setValue(lastFocusedSpaceId);
+        }
+        startSpaceSelector.value = lastFocusedSpaceId;
+        onStartSpaceChange({ target: { value: lastFocusedSpaceId } });
+      }
+      emergencyPanel.setEmergencyMode(true);
+      deferFirstNavSpeech = !autoStartWalk;
+      let res: any = null;
+      try {
+        res = await emergencyPanel.handleFindNearestExit({ suppressAlert: true });
+      } finally {
+        deferFirstNavSpeech = false;
+      }
+      if (!res || res.error || !res.chosenExit || !res.directions) {
+        return {
+          ok: false,
+          error:
+            res?.errorMessage ||
+            "No safe route available; active hazards block all exits.",
+        };
+      }
+      if (autoStartWalk && typeof (window as any).startNavigation === "function") {
+        hideRouteSummary();
+        (window as any).startNavigation();
+      }
+      return {
+        ok: true,
+        exitName: res.chosenExit.name,
+        distanceMeters: res.distanceMeters,
+      };
+    },
+    triggerSos: async (opts) => {
+      if (opts.buildingId) switchStartBuilding(opts.buildingId, true);
+      if (opts.floorId) switchStartFloor(opts.floorId);
+      if (opts.spaceId) {
+        const sp = mapData.getById("space", opts.spaceId) || mapData.getById("door", opts.spaceId);
+        const name = (sp as any)?.name || opts.spaceId;
+        if (startTomSelect && typeof startTomSelect.addOption === "function") {
+          startTomSelect.addOption({ value: opts.spaceId, text: name });
+          startTomSelect.setValue(opts.spaceId);
+        }
+        startSpaceSelector.value = opts.spaceId;
+        onStartSpaceChange({ target: { value: opts.spaceId } });
+      }
+      return broadcastSosFromCurrentLocation(opts.notes);
+    },
+    isSystemVoiceBusy: () =>
+      Boolean(
+        typeof window !== "undefined" &&
+          "speechSynthesis" in window &&
+          window.speechSynthesis.speaking
+      ),
+  });
 
   
 
@@ -4514,23 +5424,8 @@ async function init(mapDataOptions: TGetMapDataOptions) {
   if (!muteButton) {
     muteButton = document.createElement("button");
     muteButton.id = "muteButton";
-    muteButton.style.position = "fixed";
-    muteButton.style.top = "16px";
-    muteButton.style.right = "16px";
-    muteButton.style.width = "40px";
-    muteButton.style.height = "40px";
-    muteButton.style.borderRadius = "50%";
-    muteButton.style.border = "none";
-    muteButton.style.background = "rgba(20,20,20,0.85)";
-    muteButton.style.color = "#fff";
-    muteButton.style.fontSize = "18px";
-    muteButton.style.display = "flex";
-    muteButton.style.alignItems = "center";
-    muteButton.style.justifyContent = "center";
-    muteButton.style.cursor = "pointer";
-    muteButton.style.boxShadow = "0 2px 8px rgba(0,0,0,0.35)";
-    muteButton.style.zIndex = "9999"; // above the banner so it never gets covered
-    document.body.appendChild(muteButton);
+    styleUtilityPopoverButton(muteButton);
+    toolsDock.popover.appendChild(muteButton);
   }
 
   function updateMuteButtonLabel() {
@@ -4559,23 +5454,8 @@ async function init(mapDataOptions: TGetMapDataOptions) {
   if (!viewModeButton) {
     viewModeButton = document.createElement("button");
     viewModeButton.id = "viewModeButton";
-    viewModeButton.style.position = "fixed";
-    viewModeButton.style.bottom = "76px";
-    viewModeButton.style.right = "16px";
-    viewModeButton.style.width = "44px";
-    viewModeButton.style.height = "44px";
-    viewModeButton.style.borderRadius = "50%";
-    viewModeButton.style.border = "none";
-    viewModeButton.style.background = "rgba(20,20,20,0.85)";
-    viewModeButton.style.color = "#fff";
-    viewModeButton.style.fontSize = "20px";
-    viewModeButton.style.display = "flex";
-    viewModeButton.style.alignItems = "center";
-    viewModeButton.style.justifyContent = "center";
-    viewModeButton.style.cursor = "pointer";
-    viewModeButton.style.boxShadow = "0 2px 8px rgba(0,0,0,0.35)";
-    viewModeButton.style.zIndex = "9997";
-    document.body.appendChild(viewModeButton);
+    styleUtilityPopoverButton(viewModeButton);
+    toolsDock.popover.appendChild(viewModeButton);
   }
 
   function updateViewModeButtonLabel() {
@@ -4798,8 +5678,8 @@ async function init(mapDataOptions: TGetMapDataOptions) {
   function applyPositionUpdate(position: TBlueDotPositionUpdate) {
     mapView.BlueDot?.update?.(position);
 
-    if (mapView.currentFloor.id !== position.floorOrFloorId) {
-      mapView.setFloor(position.floorOrFloorId!);
+    if (position.floorOrFloorId && mapView.currentFloor?.id !== position.floorOrFloorId) {
+      mapView.setFloor(position.floorOrFloorId);
     }
 
     if (position.latitude && position.longitude) {
@@ -4895,12 +5775,20 @@ async function init(mapDataOptions: TGetMapDataOptions) {
       activeInstructions.length > 0 &&
       !isStairsDelay
     ) {
-      const { coord, instruction, id } = activeInstructions[0];
+      const lastEmittedIdx = fakePositionUpdater.getLastEmittedIndex();
+      let processedSteps = 0;
 
-      const onCorrectFloor =
-        !coord.floorId || coord.floorId === mapView.currentFloor.id;
+      while (activeInstructions.length > 0 && processedSteps < 3) {
+        const { coord, instruction, id, posIndex } = activeInstructions[0];
+        const onCorrectFloor =
+          !coord.floorId || coord.floorId === mapView.currentFloor.id;
+        const passedIndexOnOldFloor =
+          !onCorrectFloor && posIndex >= 0 && lastEmittedIdx > posIndex;
 
-      if (onCorrectFloor) {
+        if (!onCorrectFloor && !passedIndexOnOldFloor) {
+          break;
+        }
+
         const dist = haversineDistance(
           position.latitude,
           position.longitude,
@@ -4910,24 +5798,27 @@ async function init(mapDataOptions: TGetMapDataOptions) {
 
         console.log("🔍 Next in queue:", instruction, "distance:", dist, "m");
 
-        const PASS_RADIUS = 10;
-        const reachedTightly = dist < 3;
+        const PASS_RADIUS = 12;
+        const triggerRadius = /^(turn left|turn right|take|enter|exit|pass)/i.test(instruction)
+          ? 6
+          : 3.5;
+        const reachedTightly = onCorrectFloor && dist < triggerRadius;
         const passedThePoint =
+          onCorrectFloor &&
           lastDistanceToFrontInstruction !== null &&
           lastDistanceToFrontInstruction < PASS_RADIUS &&
           dist > lastDistanceToFrontInstruction;
+        const passedByIndex =
+          posIndex >= 0 && lastEmittedIdx > posIndex && (processedSteps > 0 || passedIndexOnOldFloor);
 
-        if (reachedTightly || passedThePoint) {
+        if (reachedTightly || passedThePoint || passedByIndex) {
           if (!spokenSteps.has(id)) {
             speakInstruction(instruction);
             spokenSteps.add(id);
             console.log("📢 Speaking:", instruction);
 
             const remainingMeters = positions
-              ? computeRemainingDistanceMeters(
-                  positions,
-                  fakePositionUpdater.getLastEmittedIndex()
-                )
+              ? computeRemainingDistanceMeters(positions, lastEmittedIdx)
               : 0;
             showInstructionBanner(
               instruction,
@@ -4938,8 +5829,10 @@ async function init(mapDataOptions: TGetMapDataOptions) {
 
           activeInstructions.shift();
           lastDistanceToFrontInstruction = null;
+          processedSteps++;
         } else {
           lastDistanceToFrontInstruction = dist;
+          break;
         }
       }
     }
@@ -5100,6 +5993,10 @@ resolveMapDataOptions()
   .catch((err) => {
     console.error("Initial map authentication error:", err);
     showAuthErrorToast(err?.message || "Failed to authenticate map venue.");
+    updateOfflineIndicator();
+    if (loadCampusOfflineSnapshot()) {
+      showOfflineFallbackOverlay("Network unavailable — offline campus emergency mode active.");
+    }
   });
 
 // Load a new venue

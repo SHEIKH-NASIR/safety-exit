@@ -5,7 +5,8 @@
   "source": "index.html",
   "scripts": {
     "start": "parcel index.html",
-    "build": "parcel build index.html --cache-dir .parcel-cache-build --no-scope-hoist --no-source-maps",
+    "start:local": "node scripts/dev-local.mjs",
+    "build": "parcel build index.html --cache-dir .parcel-cache-build --no-scope-hoist --no-source-maps && node -e \"require('fs').copyFileSync('sw.js','dist/sw.js')\"",
     "start:api": "node server/server.mjs"
   },
   "dependencies": {
@@ -14,10 +15,13 @@
     "@mappedin/mappedin-js": "6.0.1-beta.53",
     "@types/geodesy": "^2.2.3",
     "geodesy": "2.4.0",
-    "nodemailer": "^10.2.1"
+    "nodemailer": "^10.2.1",
+    "qrcode": "^1.5.4"
   },
   "devDependencies": {
     "@swc/core": "^1.15.33",
+    "@types/qrcode": "^1.5.6",
+    "esbuild-wasm": "^0.28.2",
     "parcel": "^2.16.4",
     "typescript": "4.4.4"
   },

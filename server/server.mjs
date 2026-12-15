@@ -193,6 +193,28 @@ function checkEmailRateLimit(ip) {
   return { allowed: true };
 }
 
+// Rate limit map for AI assistant commands: max 30 requests per minute per IP
+const aiRateLimitMap = new Map();
+const AI_RATE_LIMIT_WINDOW_MS = 60 * 1000;
+const MAX_AI_REQUESTS_PER_WINDOW = 30;
+
+function checkAiRateLimit(ip) {
+  const now = Date.now();
+  const entry = aiRateLimitMap.get(ip);
+  if (!entry || now > entry.resetAt) {
+    aiRateLimitMap.set(ip, { count: 1, resetAt: now + AI_RATE_LIMIT_WINDOW_MS });
+    return { allowed: true };
+  }
+  if (entry.count >= MAX_AI_REQUESTS_PER_WINDOW) {
+    return { allowed: false };
+  }
+  entry.count++;
+  return { allowed: true };
+}
+
+// Cooldown map for temporarily overloaded Gemini models (avoid repeated 503 delays on voice turns)
+const geminiModelCooldown = new Map();
+
 // Clean up stale rate limit entries periodically
 const cleanupTimer = setInterval(() => {
   const now = Date.now();
@@ -204,6 +226,11 @@ const cleanupTimer = setInterval(() => {
   for (const [ip, entry] of emailRateLimitMap.entries()) {
     if (now > entry.resetAt) {
       emailRateLimitMap.delete(ip);
+    }
+  }
+  for (const [ip, entry] of aiRateLimitMap.entries()) {
+    if (now > entry.resetAt) {
+      aiRateLimitMap.delete(ip);
     }
   }
   for (const [incId, timestamp] of sentIncidentEmails.entries()) {
@@ -658,6 +685,236 @@ const server = http.createServer(async (req, res) => {
           status: "failed",
           message: "SOS created, but email delivery failed. Please copy the SOS link manually.",
           incidentId,
+        }));
+      }
+    });
+    return;
+  }
+
+  // AI Voice Assistant Command Interpretation Endpoint (Free Gemini API + Local Fallback)
+  if (url.pathname === "/api/ai/command") {
+    if (req.method !== "POST") {
+      res.setHeader("Allow", "POST, OPTIONS");
+      res.writeHead(405, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Method Not Allowed", message: "Only POST is allowed on this endpoint." }));
+      return;
+    }
+
+    if (origin && !isOriginAllowed(origin)) {
+      res.writeHead(403, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Forbidden", message: "Origin not allowed by CORS policy." }));
+      return;
+    }
+
+    const clientIp = getClientIp(req);
+    const aiRate = checkAiRateLimit(clientIp);
+    if (!aiRate.allowed) {
+      res.writeHead(429, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        ok: false,
+        fallback: true,
+        reason: "rate_limited",
+        message: "AI request rate limit exceeded. Switching to local voice parser.",
+      }));
+      return;
+    }
+
+    let bodyRaw = "";
+    req.on("data", (chunk) => {
+      bodyRaw += chunk;
+      if (bodyRaw.length > 120 * 1024) {
+        req.destroy();
+      }
+    });
+
+    req.on("end", async () => {
+      let body;
+      try {
+        body = JSON.parse(bodyRaw || "{}");
+      } catch {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Bad Request", message: "Invalid JSON payload." }));
+        return;
+      }
+
+      const transcript = typeof body?.transcript === "string" ? body.transcript.trim() : "";
+      if (!transcript || transcript.length > 1000) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Invalid Parameter", message: "Missing or invalid transcript." }));
+        return;
+      }
+
+      loadEnvConfig();
+      const apiKey = (process.env.GEMINI_API_KEY || "").trim();
+      const model = (process.env.GEMINI_MODEL || "gemini-3.8-flash").trim();
+
+      if (!apiKey || apiKey === "your_free_google_ai_studio_key_here") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({
+          ok: false,
+          fallback: true,
+          reason: "not_configured",
+        }));
+        return;
+      }
+
+      const venue = body?.venue || {};
+      const state = body?.state || {};
+      const history = Array.isArray(body?.history) ? body.history.slice(-6) : [];
+      const nowObj = new Date();
+      const rawClientDt = body?.clientDateTime;
+      const currentDateTime =
+        rawClientDt && typeof rawClientDt === "object"
+          ? {
+              iso: String(rawClientDt.iso || nowObj.toISOString()).slice(0, 64),
+              local: String(rawClientDt.local || nowObj.toString()).slice(0, 120),
+              dayOfWeek: String(rawClientDt.dayOfWeek || "").slice(0, 32),
+              date: String(rawClientDt.date || "").slice(0, 64),
+              time: String(rawClientDt.time || "").slice(0, 32),
+              timeZone: String(rawClientDt.timeZone || "").slice(0, 64),
+            }
+          : {
+              iso: nowObj.toISOString(),
+              local: nowObj.toString(),
+              dayOfWeek: nowObj.toLocaleDateString("en-US", { weekday: "long" }),
+              date: nowObj.toLocaleDateString("en-US", { year: "numeric", month: "long", day: "numeric" }),
+              time: nowObj.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", hour12: true }),
+              timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
+            };
+
+      const systemPrompt = [
+        "You are Friday, CampusResQ's female AI assistant. Control the campus map OR answer any general question.",
+        "Return ONLY JSON: {\"action\":\"chat\"|\"focus_building\"|\"focus_space\"|\"set_floor\"|\"set_start\"|\"set_destination\"|\"navigate\"|\"find_nearest_exit\"|\"send_sos\"|\"pause_navigation\"|\"resume_navigation\"|\"stop_navigation\",\"buildingId\":null,\"buildingQuery\":null,\"spaceId\":null,\"spaceQuery\":null,\"floorId\":null,\"floorChoice\":null,\"startBuildingId\":null,\"startFloorId\":null,\"startSpaceId\":null,\"startSpaceQuery\":null,\"destBuildingId\":null,\"destFloorId\":null,\"destSpaceId\":null,\"destSpaceQuery\":null,\"autoStartWalk\":true,\"askFloor\":false,\"sosNotes\":null,\"reply\":string}",
+        "Rules:",
+        "1. Keep EVERY reply ultra-short: 1 concise spoken sentence (no markdown).",
+        "2. General & date/time questions: action='chat', direct 1-sentence answer. ALWAYS use currentDateTime for today's date, day of week, time, and current year. Never guess live real-time facts you lack (e.g., live weather/news/scores) — briefly state you don't have live web search access.",
+        "3. Campus rooms: use venue IDs/sampleSpaces; fix typos like 'posh'->'Porch'. Focus room='focus_space'; focus building='focus_building' (askFloor=true); whole building='set_floor' floorChoice='all'.",
+        "4. Navigation: 'from X to Y' -> 'navigate'; 'stuck/SOS' -> 'send_sos'. Mid-walk 'stop/pause' -> 'pause_navigation'; 'remove navigation/clear route' -> 'stop_navigation'; 'proceed/resume' -> 'resume_navigation'.",
+      ].join("\n");
+
+      const userPromptPayload = {
+        transcript,
+        currentDateTime,
+        currentState: state,
+        recentHistory: history,
+        venue,
+      };
+
+      try {
+        const now = Date.now();
+        const fastDefaults = ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite"];
+        const orderedModels = model.includes("lite")
+          ? [model, ...fastDefaults]
+          : fastDefaults;
+        const rawCandidates = [...new Set(orderedModels)];
+        const activeCandidates = rawCandidates.filter((m) => (geminiModelCooldown.get(m) || 0) <= now);
+        const candidateModels = (activeCandidates.length > 0 ? activeCandidates : rawCandidates).slice(0, 2);
+
+        let geminiData = null;
+        let usedModel = model;
+        let lastStatus = 0;
+
+        for (const m of candidateModels) {
+          const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(m)}:generateContent`;
+          const thinkingCfg = { thinkingLevel: "minimal" };
+          let geminiRes;
+          try {
+            geminiRes = await fetch(endpoint, {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                "x-goog-api-key": apiKey,
+              },
+              signal: AbortSignal.timeout(9000),
+              body: JSON.stringify({
+                systemInstruction: {
+                  parts: [{ text: systemPrompt }],
+                },
+                contents: [
+                  {
+                    role: "user",
+                    parts: [{ text: JSON.stringify(userPromptPayload) }],
+                  },
+                ],
+                generationConfig: {
+                  thinkingConfig: thinkingCfg,
+                },
+              }),
+            });
+          } catch {
+            lastStatus = 504;
+            geminiModelCooldown.set(m, Date.now() + 30 * 1000);
+            continue;
+          }
+
+          if (geminiRes.ok) {
+            geminiData = await geminiRes.json();
+            usedModel = m;
+            break;
+          }
+          lastStatus = geminiRes.status;
+          if ([404, 429, 503].includes(geminiRes.status)) {
+            geminiModelCooldown.set(m, Date.now() + 30 * 1000);
+            continue;
+          }
+          if (geminiRes.status !== 500) {
+            break;
+          }
+        }
+
+        if (!geminiData) {
+          console.warn(`[CampusResQ AI] Upstream status ${lastStatus}; falling back to local parser.`);
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({
+            ok: false,
+            fallback: true,
+            reason: "upstream_error",
+          }));
+          return;
+        }
+
+        const rawText = (geminiData?.candidates?.[0]?.content?.parts || [])
+          .map((p) => (typeof p?.text === "string" ? p.text : ""))
+          .join("");
+        if (!rawText) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: false, fallback: true, reason: "empty_response" }));
+          return;
+        }
+
+        let parsedCommand;
+        const cleanedJsonText = rawText
+          .replace(/^```(?:json)?\s*/i, "")
+          .replace(/\s*```$/i, "")
+          .trim();
+        const firstBrace = cleanedJsonText.indexOf("{");
+        const lastBrace = cleanedJsonText.lastIndexOf("}");
+        if (firstBrace >= 0 && lastBrace > firstBrace) {
+          try {
+            parsedCommand = JSON.parse(cleanedJsonText.slice(firstBrace, lastBrace + 1));
+          } catch {
+            parsedCommand = { action: "chat", reply: cleanedJsonText };
+          }
+        } else {
+          parsedCommand = { action: "chat", reply: cleanedJsonText };
+        }
+        if (!parsedCommand.action || parsedCommand.action === "none") {
+          parsedCommand.action = "chat";
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({
+          ok: true,
+          source: "gemini",
+          model: usedModel,
+          command: parsedCommand,
+        }));
+      } catch (err) {
+        console.warn("[CampusResQ AI] Gemini call failed, using local fallback:", err?.message || "unknown");
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({
+          ok: false,
+          fallback: true,
+          reason: "exception",
         }));
       }
     });

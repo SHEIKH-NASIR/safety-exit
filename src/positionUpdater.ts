@@ -40,6 +40,13 @@ export class DynamicPositionUpdater {
   }
 
   /**
+   * Returns true if simulated position updates are paused in place
+   */
+  isPaused(): boolean {
+    return this.paused;
+  }
+
+  /**
    * Start a new set of position updates
    */
   start(

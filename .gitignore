@@ -5,6 +5,7 @@ node_modules/
 .cache/
 .parcel-cache/
 .parcel-cache-build/
+.dev-dist/
 dist/
 
 # Environment files & Secrets

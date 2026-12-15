@@ -2,7 +2,7 @@
 <html>
   <head>
     <meta charset="utf-8" />
-    <title>Blue Dot Location Generator</title>
+    <title>CampusResQ — Emergency Indoor Navigation</title>
     <meta
       name="viewport"
       content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover"
@@ -77,11 +77,11 @@
         left: 12px;
         z-index: 20;
         background: var(--surface);
-        padding: 10px 16px;
+        padding: 9px 14px;
         border-radius: 999px;
         box-shadow: var(--shadow);
         font-weight: 700;
-        font-size: 14px;
+        font-size: 13px;
         display: flex;
         align-items: center;
         gap: 8px;
@@ -103,12 +103,14 @@
         background: var(--surface);
         border: none;
         border-radius: 999px;
-        padding: 10px 14px;
-        font-size: 14px;
+        padding: 9px 14px;
+        font-size: 13px;
         font-weight: 600;
         box-shadow: var(--shadow);
         appearance: none;
         cursor: pointer;
+        min-width: 104px;
+        text-align: center;
       }
 
       /*
@@ -278,12 +280,12 @@
       @media (min-width: 900px) {
         #sidebar {
           position: fixed;
-          top: calc(72px + var(--safe-top));
+          top: calc(64px + var(--safe-top));
           left: 12px;
-          bottom: 12px;
-          width: 340px;
+          bottom: 58px;
+          width: 316px;
           border-radius: var(--radius-lg);
-          padding: 12px 18px 18px;
+          padding: 10px 14px 16px;
           transition: transform 0.28s ease, opacity 0.28s ease;
         }
         #sidebar.collapsed {
@@ -297,13 +299,13 @@
       #sidebarToggleBtn {
         position: fixed;
         top: calc(12px + var(--safe-top));
-        left: 200px;
+        left: 148px;
         z-index: 21;
         background: var(--surface);
         color: var(--text);
         border: none;
         border-radius: 999px;
-        padding: 10px 14px;
+        padding: 9px 12px;
         font-size: 13px;
         font-weight: 600;
         box-shadow: var(--shadow);
@@ -315,6 +317,73 @@
       }
       #sidebarToggleBtn:hover {
         background: var(--surface-muted);
+      }
+
+      /* Subtle offline / queued SOS pill — invisible when online & idle */
+      #crqOfflinePill {
+        display: none;
+        position: fixed;
+        top: calc(54px + var(--safe-top));
+        left: 12px;
+        z-index: 24;
+        background: rgba(154, 52, 18, 0.94);
+        color: #fff;
+        padding: 5px 11px;
+        border-radius: 999px;
+        font-size: 11px;
+        font-weight: 700;
+        box-shadow: 0 3px 12px rgba(0,0,0,0.22);
+        cursor: pointer;
+      }
+
+      /* Route accessibility pill segmented bar inside sidebar */
+      .crq-access-group {
+        display: flex;
+        gap: 4px;
+        background: var(--surface-muted);
+        padding: 4px;
+        border-radius: 10px;
+        border: 1px solid var(--border);
+        margin-top: 4px;
+      }
+      .crq-access-btn {
+        flex: 1;
+        border: none;
+        background: transparent;
+        color: var(--text-muted);
+        font-size: 11px;
+        font-weight: 700;
+        padding: 6px 4px;
+        border-radius: 7px;
+        cursor: pointer;
+        transition: all 0.15s ease;
+        white-space: nowrap;
+      }
+      .crq-access-btn.active {
+        background: var(--surface);
+        color: var(--accent);
+        box-shadow: 0 1px 4px rgba(0,0,0,0.12);
+      }
+
+      /* Consolidated Quick Tools Popover anchored next to ⚙️ */
+      #crqToolsPopover {
+        position: fixed;
+        bottom: 76px;
+        right: 68px;
+        z-index: 9998;
+        display: none;
+        align-items: center;
+        gap: 6px;
+        background: rgba(15, 23, 42, 0.92);
+        backdrop-filter: blur(8px);
+        -webkit-backdrop-filter: blur(8px);
+        padding: 6px 8px;
+        border-radius: 999px;
+        box-shadow: 0 6px 24px rgba(0,0,0,0.32);
+        border: 1px solid rgba(255,255,255,0.14);
+      }
+      #crqToolsPopover.open {
+        display: flex;
       }
 
       /* =========================================================
@@ -330,11 +399,15 @@
         }
 
         #sidebarToggleBtn {
-          left: auto;
-          right: 180px;
-          top: 10px;
+          left: 146px;
+          right: auto;
+          top: calc(10px + var(--safe-top));
           font-size: 11px;
           padding: 8px 10px;
+        }
+        #nav-instruction-banner {
+          top: 56px !important;
+          max-width: min(92vw, 440px) !important;
         }
 
         #sidebar {
@@ -506,11 +579,13 @@
         <div id="mappedin-map" style="width: 100%; height: 100%"></div>
       </div>
 
-      <div class="topbar"><span class="dot"></span> Blue Dot Navigator</div>
+      <div class="topbar"><span class="dot"></span> CampusResQ</div>
 
       <button id="sidebarToggleBtn" title="Toggle Navigation Panel">
         <span>☰</span> <span>Places & Routes</span>
       </button>
+
+      <div id="crqOfflinePill" title="Offline Mode Status">📡 Offline Mode</div>
 
       <select id="floorSelector"></select>
 
@@ -646,6 +721,19 @@
               <select id="endCategory" style="display: none;"></select>
               <select id="endSpace"></select>
             </div>
+            </div>
+          </div>
+
+          <!-- Accessible / Step-Free vs Fire Stairs Routing -->
+          <div style="margin: 6px 0 4px 0;">
+            <div style="font-size: 11px; font-weight: 600; color: var(--text-muted); display:flex; align-items:center; justify-content:space-between;">
+              <span>Route Preference</span>
+              <button id="btnOpenRoomQrModal" type="button" style="background:none; border:none; color:var(--accent); font-size:11px; font-weight:700; cursor:pointer; padding:0;">📱 Room QR</button>
+            </div>
+            <div id="routeAccessModeRow" class="crq-access-group" role="group" aria-label="Route preference">
+              <button type="button" class="crq-access-btn active" data-access-mode="standard">Standard</button>
+              <button type="button" class="crq-access-btn" data-access-mode="accessible" title="Elevators and ramps only (avoid stairs)">♿ Step-Free</button>
+              <button type="button" class="crq-access-btn" data-access-mode="stairs_only" title="Emergency stairs only (avoid elevators)">🪜 Stairs Only</button>
             </div>
           </div>
 

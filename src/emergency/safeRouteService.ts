@@ -1,7 +1,72 @@
-import { MapData, Space, Door, Directions } from "@mappedin/mappedin-js";
+import { MapData, Space, Door, Directions, TDirectionZone } from "@mappedin/mappedin-js";
 import { exitRegistry } from "./exitRegistry";
 import { hazardStore } from "./hazardStore";
 import { BuildingEntranceExit, NearestExitResult } from "./types";
+
+export type RouteAccessMode = "standard" | "accessible" | "stairs_only";
+
+function makeCircleZonePolygon(lat: number, lon: number, radiusMeters = 2.0): any {
+  const earthR = 6371000;
+  const ring: [number, number][] = [];
+  for (let i = 0; i <= 10; i++) {
+    const angle = (i / 10) * 2 * Math.PI;
+    const dLat = (radiusMeters / earthR) * Math.cos(angle);
+    const dLon = (radiusMeters / (earthR * Math.cos((lat * Math.PI) / 180))) * Math.sin(angle);
+    ring.push([lon + (dLon * 180) / Math.PI, lat + (dLat * 180) / Math.PI]);
+  }
+  return {
+    type: "Feature",
+    properties: {},
+    geometry: { type: "Polygon", coordinates: [ring] },
+  };
+}
+
+export function buildDirectionOptions(
+  mapData: MapData,
+  baseZones: TDirectionZone[],
+  accessMode: RouteAccessMode = "standard"
+): { zones?: TDirectionZone[]; accessible?: boolean } | undefined {
+  const zones = [...baseZones];
+
+  if (accessMode === "stairs_only" && mapData) {
+    try {
+      const conns = (mapData.getByType("connection") as any[]) || [];
+      for (const conn of conns) {
+        if (conn?.type !== "elevator") continue;
+        const coords = Array.isArray(conn.coordinates) ? conn.coordinates : [];
+        for (const c of coords) {
+          if (typeof c?.latitude === "number" && typeof c?.longitude === "number") {
+            const fl = c.floorId ? mapData.getById("floor", c.floorId) : undefined;
+            zones.push({
+              geometry: makeCircleZonePolygon(c.latitude, c.longitude, 2.5),
+              cost: Infinity,
+              ...(fl ? { floor: fl } : {}),
+            });
+          }
+        }
+      }
+      const spaces = (mapData.getByType("space") as any[]) || [];
+      for (const sp of spaces) {
+        const isElev =
+          sp?.type === "connection.elevator" || /\b(?:elevator|lift)\b/i.test(sp?.name || "");
+        if (isElev && sp?.center && sp?.floor) {
+          zones.push({
+            geometry: makeCircleZonePolygon(sp.center.latitude, sp.center.longitude, 2.5),
+            cost: Infinity,
+            floor: sp.floor,
+          });
+        }
+      }
+    } catch {
+      // Non-fatal if venue lacks connection metadata
+    }
+  }
+
+  const opt: { zones?: TDirectionZone[]; accessible?: boolean } = {};
+  if (zones.length > 0) opt.zones = zones;
+  if (accessMode === "accessible") opt.accessible = true;
+  return opt.zones || opt.accessible ? opt : undefined;
+}
 
 /**
  * Robust Point-in-Polygon test using standard ray casting
@@ -105,6 +170,16 @@ export function doesRouteIntersectPolygon(
 }
 
 export class SafeRouteService {
+  private accessMode: RouteAccessMode = "standard";
+
+  setAccessMode(mode: RouteAccessMode): void {
+    this.accessMode = mode;
+  }
+
+  getAccessMode(): RouteAccessMode {
+    return this.accessMode;
+  }
+
   /**
    * Calculates safe directions between start and destination respecting all active hazard zones.
    */
@@ -139,10 +214,11 @@ export class SafeRouteService {
     }
 
     const zones = hazardStore.getMappedinZones(mapData, buildingId);
+    const dirOpts = buildDirectionOptions(mapData, zones, this.accessMode);
     try {
       const getDir = (s: any, d: any) =>
-        zones.length > 0
-          ? mapData.getDirections(s, d, { zones })
+        dirOpts
+          ? mapData.getDirections(s, d, dirOpts)
           : mapData.getDirections(s, d);
 
       let res = getDir(start, destination);
@@ -346,13 +422,14 @@ export class SafeRouteService {
       }
 
       try {
-        let directions = zones.length > 0
-          ? mapData.getDirections(startSpace, exitTarget as any, { zones })
+        const dirOpts = buildDirectionOptions(mapData, zones, this.accessMode);
+        let directions = dirOpts
+          ? mapData.getDirections(startSpace, exitTarget as any, dirOpts)
           : mapData.getDirections(startSpace, exitTarget as any);
 
         if (!directions && exitDoor?.center) {
-          directions = zones.length > 0
-            ? mapData.getDirections(startSpace, exitDoor.center, { zones })
+          directions = dirOpts
+            ? mapData.getDirections(startSpace, exitDoor.center, dirOpts)
             : mapData.getDirections(startSpace, exitDoor.center);
         }
 
