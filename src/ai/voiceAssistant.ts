@@ -223,6 +223,8 @@ export class CampusResQVoiceAssistant {
   private wantsContinuousListen = false;
   private resumeRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private isProcessingCommand = false;
+  private micPermissionChecked = false;
+  private consecutiveMicErrors = 0;
   private sleepMode = false;
   private isSpeaking = false;
   private isExpanded = false;
@@ -694,6 +696,7 @@ export class CampusResQVoiceAssistant {
       const confidence =
         typeof result?.[0]?.confidence === "number" ? result[0].confidence : 1;
       if (!transcript || this.isNavSpeechEcho(transcript)) return;
+      this.consecutiveMicErrors = 0;
 
       const venue = this.host.getVenueSnapshot();
       const isBusyOrNav =
@@ -766,14 +769,24 @@ export class CampusResQVoiceAssistant {
           "AI",
           "Microphone permission was denied. Please allow microphone access in your browser address bar, or type your command below."
         );
+      } else if (err === "no-speech" && this.wantsContinuousListen) {
+        // Silence timeout is normal with continuous=false; resume quietly without flashing error UI
+        this.scheduleResumeListening(150);
       } else if (this.wantsContinuousListen) {
-        if (!this.isSpeaking && !this.isProcessingCommand) {
-          this.setMood(
-            "idle",
-            this.sleepMode ? "💤 Sleeping — say 'Friday, listen' to wake" : "Reconnecting mic..."
-          );
+        this.consecutiveMicErrors++;
+        if (this.consecutiveMicErrors >= 4) {
+          this.wantsContinuousListen = false;
+          const hint =
+            err === "network"
+              ? "Browser speech service unreachable (check Chrome/network or Brave Shields). You can still type commands below."
+              : err === "audio-capture"
+              ? "Microphone unavailable or busy in another tab/app. Close other mic tabs or select your mic in browser settings."
+              : `Voice recognition stopped (${err || "unknown error"}). Type below or click 🎙️ to retry.`;
+          this.setMood("alert", `Mic error (${err || "error"}) — check mic or type below`);
+          this.appendMessage("AI", hint);
+        } else {
+          this.scheduleResumeListening(450);
         }
-        this.scheduleResumeListening(err === "no-speech" ? 120 : 320);
       } else {
         this.setMood(
           "idle",
@@ -785,13 +798,7 @@ export class CampusResQVoiceAssistant {
     rec.onend = () => {
       this.isListening = false;
       if (this.wantsContinuousListen) {
-        if (!this.isSpeaking && !this.isProcessingCommand) {
-          this.setMood(
-            "idle",
-            this.sleepMode ? "💤 Sleeping — say 'Friday, listen' to wake" : "Reconnecting mic..."
-          );
-        }
-        this.scheduleResumeListening(140);
+        this.scheduleResumeListening(180);
       } else if (!this.isSpeaking && !this.isProcessingCommand) {
         this.setMood(
           "idle",
@@ -830,11 +837,13 @@ export class CampusResQVoiceAssistant {
       return;
     }
 
-    // Request explicit microphone permission first so user sees browser Allow prompt cleanly
-    if (navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === "function") {
+    // Request explicit microphone permission once per session and allow driver handle to settle
+    if (!this.micPermissionChecked && navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === "function") {
       try {
         const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
         stream.getTracks().forEach((t) => t.stop());
+        this.micPermissionChecked = true;
+        await new Promise((r) => setTimeout(r, 180));
       } catch {
         this.setMood("alert", "Microphone permission required.");
         this.appendMessage(
@@ -845,6 +854,7 @@ export class CampusResQVoiceAssistant {
       }
     }
 
+    this.consecutiveMicErrors = 0;
     this.sleepMode = false;
     this.wantsContinuousListen = true;
     this.tryResumeListening();
@@ -958,7 +968,7 @@ export class CampusResQVoiceAssistant {
                 if (this.isListening) {
                   this.setMood("listening", "Listening...");
                 } else {
-                  this.setMood("idle", "Reconnecting mic...");
+                  this.setMood("idle", "Starting mic...");
                   this.scheduleResumeListening(120);
                 }
               } else {
@@ -1877,6 +1887,13 @@ export class CampusResQVoiceAssistant {
       return {
         action: "chat",
         reply: "Hello! I'm Friday. How can I help?",
+      };
+    }
+
+    if (/\b(?:are you listening|can you hear me|are you there|do you hear me)\b/.test(norm)) {
+      return {
+        action: "chat",
+        reply: "Yes, I am listening. How can I help?",
       };
     }
 
