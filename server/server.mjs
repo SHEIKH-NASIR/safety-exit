@@ -782,23 +782,33 @@ const server = http.createServer(async (req, res) => {
               timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
             };
 
-      const systemPrompt = [
-        "You are Friday, CampusResQ's female AI assistant. Control the campus map OR answer any general question.",
-        "Return ONLY JSON: {\"action\":\"chat\"|\"focus_building\"|\"focus_space\"|\"set_floor\"|\"set_start\"|\"set_destination\"|\"navigate\"|\"find_nearest_exit\"|\"send_sos\"|\"pause_navigation\"|\"resume_navigation\"|\"stop_navigation\",\"buildingId\":null,\"buildingQuery\":null,\"spaceId\":null,\"spaceQuery\":null,\"floorId\":null,\"floorChoice\":null,\"startBuildingId\":null,\"startFloorId\":null,\"startSpaceId\":null,\"startSpaceQuery\":null,\"destBuildingId\":null,\"destFloorId\":null,\"destSpaceId\":null,\"destSpaceQuery\":null,\"autoStartWalk\":true,\"askFloor\":false,\"sosNotes\":null,\"reply\":string}",
-        "Rules:",
-        "1. Keep EVERY reply ultra-short: 1 concise spoken sentence (no markdown).",
-        "2. General & date/time questions: action='chat', direct 1-sentence answer. ALWAYS use currentDateTime for today's date, day of week, time, and current year. Never guess live real-time facts you lack (e.g., live weather/news/scores) — briefly state you don't have live web search access.",
-        "3. Campus rooms: use venue IDs/sampleSpaces; fix typos like 'posh'->'Porch'. Focus room='focus_space'; focus building='focus_building' (askFloor=true); whole building='set_floor' floorChoice='all'.",
-        "4. Navigation: 'from X to Y' -> 'navigate'; 'stuck/SOS' -> 'send_sos'. Mid-walk 'stop/pause' -> 'pause_navigation'; 'remove navigation/clear route' -> 'stop_navigation'; 'proceed/resume' -> 'resume_navigation'.",
-      ].join("\n");
+      const isSimpleChat =
+        Boolean(body?.simpleChat) ||
+        !/\b(building|floor|level|room|classroom|office|porch|posh|waterloo|school|dr|prof|washroom|kitchen|bed\s*room|bedroom|cafeteria|library|courtyard|exit|sos|stuck|route|navigate|navigation|focus|zoom|start|destination|fill|set|select|stop|pause|resume|proceed)\b/i.test(
+          transcript
+        );
 
-      const userPromptPayload = {
-        transcript,
-        currentDateTime,
-        currentState: state,
-        recentHistory: history,
-        venue,
-      };
+      const systemPrompt = isSimpleChat
+        ? `You are Friday, CampusResQ's female AI assistant. Reply in 1 ultra-short spoken sentence (max 18 words, plain text, no markdown). Today is ${currentDateTime.dayOfWeek}, ${currentDateTime.date} (${currentDateTime.time}). Never guess live web facts you lack (weather/news/scores).`
+        : [
+            "You are Friday, CampusResQ's female AI assistant. Control the campus map OR answer any general question.",
+            "Return ONLY minimal JSON (omit null fields): {\"action\":\"chat\"|\"focus_building\"|\"focus_space\"|\"set_floor\"|\"set_start\"|\"set_destination\"|\"navigate\"|\"find_nearest_exit\"|\"send_sos\"|\"pause_navigation\"|\"resume_navigation\"|\"stop_navigation\",\"buildingId\"?:string,\"buildingQuery\"?:string,\"spaceId\"?:string,\"spaceQuery\"?:string,\"floorId\"?:string,\"floorChoice\"?:string,\"startSpaceQuery\"?:string,\"destSpaceQuery\"?:string,\"autoStartWalk\"?:boolean,\"askFloor\"?:boolean,\"sosNotes\"?:string,\"reply\":string}",
+            "Rules:",
+            "1. Keep EVERY reply ultra-short: 1 concise spoken sentence (no markdown).",
+            "2. General & date/time questions: action='chat', direct 1-sentence answer using currentDateTime.",
+            "3. Campus rooms: use venue IDs/sampleSpaces; fix typos like 'posh'->'Porch'. Focus room='focus_space'; focus building='focus_building' (askFloor=true); whole building='set_floor' floorChoice='all'.",
+            "4. Navigation: 'from X to Y' -> 'navigate'; 'stuck/SOS' -> 'send_sos'. Mid-walk 'stop/pause' -> 'pause_navigation'; 'remove navigation/clear route' -> 'stop_navigation'; 'proceed/resume' -> 'resume_navigation'.",
+          ].join("\n");
+
+      const userContentText = isSimpleChat
+        ? transcript
+        : JSON.stringify({
+            transcript,
+            currentDateTime,
+            currentState: state,
+            recentHistory: history.slice(-2),
+            venue,
+          });
 
       try {
         const now = Date.now();
@@ -833,11 +843,12 @@ const server = http.createServer(async (req, res) => {
                 contents: [
                   {
                     role: "user",
-                    parts: [{ text: JSON.stringify(userPromptPayload) }],
+                    parts: [{ text: userContentText }],
                   },
                 ],
                 generationConfig: {
                   thinkingConfig: thinkingCfg,
+                  maxOutputTokens: isSimpleChat ? 70 : 120,
                 },
               }),
             });

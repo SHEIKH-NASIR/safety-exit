@@ -1256,36 +1256,35 @@ export class CampusResQVoiceAssistant {
   ): Promise<ParsedAiCommand | null> {
     const urls = getBackendApiCandidateUrls("/api/ai/command");
     const looksLikeCampusQuery =
-      /\b(building|floor|level|room|classroom|office|porch|posh|waterloo|school|dr|prof|washroom|kitchen|cafeteria|library|courtyard|exit|sos|stuck|route|navigate|focus|zoom|start|destination)\b/i.test(
+      /\b(building|floor|level|room|classroom|office|porch|posh|waterloo|school|dr|prof|washroom|kitchen|bed\s*room|bedroom|cafeteria|library|courtyard|exit|sos|stuck|route|navigate|navigation|focus|zoom|start|destination|fill|set|select)\b/i.test(
         transcript
       );
-    const compactVenue = {
-      buildings: venue.buildings.map((b) => {
-        if (!looksLikeCampusQuery) {
-          return { id: b.id, name: b.name, shortName: b.shortName, floors: b.floors };
+    const compactVenue = looksLikeCampusQuery
+      ? {
+          buildings: venue.buildings.map((b) => {
+            const uniqNames: string[] = [];
+            const seen = new Set<string>();
+            for (const sp of venue.spaces) {
+              if (sp.buildingId !== b.id) continue;
+              const n = sp.name.trim();
+              const key = n.toLowerCase();
+              if (n.length < 2 || seen.has(key)) continue;
+              seen.add(key);
+              uniqNames.push(n);
+              if (uniqNames.length >= 45) break;
+            }
+            return {
+              id: b.id,
+              name: b.name,
+              shortName: b.shortName,
+              floors: b.floors,
+              sampleSpaces: uniqNames,
+            };
+          }),
+          professors: venue.professors,
+          note: "Put spoken room/location names into startSpaceQuery / destSpaceQuery / spaceQuery so the app fuzzy-matches exact room IDs locally.",
         }
-        const uniqNames: string[] = [];
-        const seen = new Set<string>();
-        for (const sp of venue.spaces) {
-          if (sp.buildingId !== b.id) continue;
-          const n = sp.name.trim();
-          const key = n.toLowerCase();
-          if (n.length < 2 || seen.has(key)) continue;
-          seen.add(key);
-          uniqNames.push(n);
-          if (uniqNames.length >= 45) break;
-        }
-        return {
-          id: b.id,
-          name: b.name,
-          shortName: b.shortName,
-          floors: b.floors,
-          sampleSpaces: uniqNames,
-        };
-      }),
-      professors: looksLikeCampusQuery ? venue.professors : {},
-      note: "Put spoken room/location names into startSpaceQuery / destSpaceQuery / spaceQuery so the app fuzzy-matches exact room IDs locally.",
-    };
+      : undefined;
 
     for (const url of urls) {
       try {
@@ -1295,24 +1294,36 @@ export class CampusResQVoiceAssistant {
           signal: typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
             ? AbortSignal.timeout(14000)
             : undefined,
-          body: JSON.stringify({
-            transcript,
-            venue: compactVenue,
-            state: {
-              ...venue.state,
-              pendingQuestion: this.pendingQuestion,
-              pendingBuildingId: this.pendingBuildingId,
-            },
-            clientDateTime: {
-              iso: new Date().toISOString(),
-              local: new Date().toString(),
-              dayOfWeek: new Date().toLocaleDateString("en-US", { weekday: "long" }),
-              date: new Date().toLocaleDateString("en-US", { year: "numeric", month: "long", day: "numeric" }),
-              time: new Date().toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", hour12: true }),
-              timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-            },
-            history: this.history.slice(-2),
-          }),
+          body: JSON.stringify(
+            looksLikeCampusQuery
+              ? {
+                  transcript,
+                  venue: compactVenue,
+                  state: {
+                    ...venue.state,
+                    pendingQuestion: this.pendingQuestion,
+                    pendingBuildingId: this.pendingBuildingId,
+                  },
+                  clientDateTime: {
+                    iso: new Date().toISOString(),
+                    local: new Date().toString(),
+                    dayOfWeek: new Date().toLocaleDateString("en-US", { weekday: "long" }),
+                    date: new Date().toLocaleDateString("en-US", { year: "numeric", month: "long", day: "numeric" }),
+                    time: new Date().toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", hour12: true }),
+                    timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+                  },
+                  history: this.history.slice(-2),
+                }
+              : {
+                  transcript,
+                  simpleChat: true,
+                  clientDateTime: {
+                    dayOfWeek: new Date().toLocaleDateString("en-US", { weekday: "long" }),
+                    date: new Date().toLocaleDateString("en-US", { year: "numeric", month: "long", day: "numeric" }),
+                    time: new Date().toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", hour12: true }),
+                  },
+                }
+          ),
         });
         const ct = res.headers.get("content-type") || "";
         if (!res.ok || !ct.includes("application/json")) continue;
@@ -2079,6 +2090,29 @@ export class CampusResQVoiceAssistant {
         action: "chat",
         reply: "Yes, I am listening. How can I help?",
       };
+    }
+
+    if (/^(?:what is your name|who are you|your name)$/.test(norm)) {
+      return { action: "chat", reply: "I'm Friday, your CampusResQ navigation assistant." };
+    }
+    if (/^(?:how are you|how s it going|how are you doing)$/.test(norm)) {
+      return { action: "chat", reply: "Doing great and ready to help!" };
+    }
+    if (/^(?:thank you|thanks|thanks a lot|thank you very much)$/.test(norm)) {
+      return { action: "chat", reply: "You're welcome!" };
+    }
+    if (/^(?:where am i|what is my current location|what is my location|which room am i in)$/.test(norm)) {
+      const curId = venue.state.startSpaceId || venue.state.focusedSpaceId;
+      const sp = curId ? venue.spaces.find((s) => s.id === curId) : undefined;
+      if (sp) {
+        const bObj = venue.buildings.find((b) => b.id === sp.buildingId);
+        const flName = bObj?.floors.find((f) => f.id === sp.floorId)?.name;
+        return {
+          action: "chat",
+          reply: `You are at ${sp.name}${bObj ? ` in ${bObj.name}` : ""}${flName ? `, ${flName}` : ""}.`,
+        };
+      }
+      return { action: "chat", reply: "Tell me your room name or scan a Room QR code to set your location." };
     }
 
     if (/^(?:what can you do|anything you want|help|capabilities)$/.test(norm)) {
