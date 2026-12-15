@@ -4174,6 +4174,8 @@ async function init(mapDataOptions: TGetMapDataOptions) {
       const fl = mapData.getById("floor", floorId);
       badge.textContent = fl?.name || (floorId === "all" ? "All Floors" : "Level 1");
     }
+    const startFSel = document.getElementById("startFloorSelector") as HTMLSelectElement;
+    if (startFSel && startFSel.value !== floorId) startFSel.value = floorId;
     const navFSel = document.getElementById("navFloorSelector") as HTMLSelectElement;
     if (navFSel && navFSel.value !== floorId) navFSel.value = floorId;
 
@@ -4257,6 +4259,8 @@ async function init(mapDataOptions: TGetMapDataOptions) {
 
   function switchDestFloor(floorId: string) {
     currentDestFloorId = floorId;
+    const destFSel = document.getElementById("destFloorSelector") as HTMLSelectElement;
+    if (destFSel && destFSel.value !== floorId) destFSel.value = floorId;
     const badge = document.getElementById("destFloorBadge");
     if (badge) {
       const fl = mapData.getById("floor", floorId);

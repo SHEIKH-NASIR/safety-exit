@@ -1384,7 +1384,10 @@ export class CampusResQVoiceAssistant {
       return { id: "all", label: "all floors (whole building)" };
     }
 
-    if (floorChoice === "2" || /\b(floor\s*2|2\s*floor|level\s*2|upper floor)\b/.test(q)) {
+    if (
+      floorChoice === "2" ||
+      /\b(floor\s*2|2\s*floor|level\s*2|level\s*21|2nd\s*floor|second\s*floor|upper\s*floor|upstairs?)\b/.test(q)
+    ) {
       if (building.floors.length >= 2) {
         return { id: building.floors[1].id, label: building.floors[1].name };
       }
@@ -1397,12 +1400,47 @@ export class CampusResQVoiceAssistant {
 
     if (
       floorChoice === "1" ||
-      /\b(floor\s*1|1\s*floor|level\s*1|ground floor)\b/.test(q)
+      /\b(floor\s*1|1\s*floor|level\s*1|1st\s*floor|first\s*floor|ground\s*floor|downstairs?)\b/.test(q)
     ) {
       return { id: building.floors[0].id, label: building.floors[0].name };
     }
 
     return undefined;
+  }
+
+  private resolveBuildingAndFloorContext(
+    venue: AiVenueSnapshot,
+    explicitBuildingId?: string | null,
+    query?: string | null,
+    fallbackBuildingId?: string | null
+  ): {
+    building?: AiBuildingInfo;
+    floor?: { id: string; label: string; note?: string };
+  } {
+    let building = this.resolveBuilding(venue, explicitBuildingId, query);
+    const q = normalizeSpokenNumbers(query || "");
+    const asksUpperFloor =
+      /\b(floor\s*2|2\s*floor|level\s*2|level\s*21|2nd\s*floor|second\s*floor|upper\s*floor|upstairs?)\b/.test(q);
+    const asksAnyFloor =
+      asksUpperFloor ||
+      /\b(floor\s*1|1\s*floor|level\s*1|1st\s*floor|first\s*floor|ground\s*floor|downstairs?)\b/.test(q);
+
+    if (!building && asksUpperFloor) {
+      building = venue.buildings.find((b) => (b.floors?.length || 0) >= 2);
+    }
+    if (!building && asksAnyFloor && fallbackBuildingId) {
+      building = venue.buildings.find((b) => b.id === fallbackBuildingId);
+    }
+    if (!building && asksAnyFloor) {
+      building =
+        venue.buildings.find((b) => (b.floors?.length || 0) >= 2) ||
+        venue.buildings[0];
+    }
+
+    const floor = building
+      ? this.resolveFloorChoice(building, null, null, query)
+      : undefined;
+    return { building, floor };
   }
 
   private resolveSpace(
@@ -1443,10 +1481,13 @@ export class CampusResQVoiceAssistant {
       if (fPool.length > 0) pool = fPool;
     }
 
-    // Clean filler and building/floor words from query for room matching
+    // Clean filler and building/floor phrases BEFORE digit extraction so "level 2" never matches "Office 2"
     const cleanQ = stripFridayWake(q)
       .replace(/\b(main building|office building 1|office building|waterloo venue|waterloo|school)\b/g, " ")
-      .replace(/\b(i am|im|i m|stuck|currently|in|at|from|to|go|navigate|navigation|start|destiny|room|number|the|building|floor|level|send|sos|please|help|me|focus|zoom|show|find|locate|want|you)\b/g, " ")
+      .replace(/\b(?:of|on|at|in|to|from)?\s*\b(?:level|floor|fl)\s*(?:number|no)?\s*\d+\b/g, " ")
+      .replace(/\b(?:1st|first|2nd|second|3rd|third|ground|upper|upstairs|upstair|downstairs|downstair)\s*(?:floor|level)?\b/g, " ")
+      .replace(/\broom\s*(?:number|no)?(?=\s*\d)\b/g, " ")
+      .replace(/\b(did you know that|tell me|i am|im|i m|stuck|currently|in|at|from|to|of|on|go|navigate|navigation|start|destiny|number|the|building|floor|level|send|sos|please|help|me|focus|zoom|show|find|locate|want|you)\b/g, " ")
       .replace(/\s+/g, " ")
       .trim();
 
@@ -1757,16 +1798,36 @@ export class CampusResQVoiceAssistant {
     }
 
     if (fromToMatch || navMatch) {
-      const startB = leftPart ? this.resolveBuilding(venue, null, leftPart) : undefined;
-      const startFl = startB ? this.resolveFloorChoice(startB, null, null, leftPart) : undefined;
+      const startCtx = leftPart
+        ? this.resolveBuildingAndFloorContext(venue, null, leftPart, venue.state.focusedBuildingId)
+        : {};
+      const startB = startCtx.building;
+      const startFl = startCtx.floor;
       const startSp = leftPart
-        ? this.resolveSpace(venue, null, leftPart, startB?.id, startFl?.id)
+        ? this.resolveSpace(
+            venue,
+            null,
+            leftPart,
+            startB?.id,
+            startFl && startFl.id !== "all" ? startFl.id : undefined
+          )
         : undefined;
 
-      const destB = rightPart ? this.resolveBuilding(venue, null, rightPart) : undefined;
-      const destFl = destB ? this.resolveFloorChoice(destB, null, null, rightPart) : undefined;
+      const fallbackDestBId =
+        startSp?.buildingId || startB?.id || venue.state.startBuildingId || venue.state.focusedBuildingId;
+      const destCtx = rightPart
+        ? this.resolveBuildingAndFloorContext(venue, null, rightPart, fallbackDestBId)
+        : {};
+      const destB = destCtx.building;
+      const destFl = destCtx.floor;
       const destSp = rightPart
-        ? this.resolveSpace(venue, null, rightPart, destB?.id, destFl?.id)
+        ? this.resolveSpace(
+            venue,
+            null,
+            rightPart,
+            destB?.id,
+            destFl && destFl.id !== "all" ? destFl.id : undefined
+          )
         : undefined;
 
       return {
@@ -1781,7 +1842,7 @@ export class CampusResQVoiceAssistant {
         destSpaceQuery: rightPart || null,
         autoStartWalk: true,
         reply: "Setting your route and starting voice navigation.",
-        _matchedLocal: Boolean(destSp || (destB && !/\d{2,}/.test(rightPart))),
+        _matchedLocal: Boolean(destSp || (destB && (!/\d{2,}/.test(rightPart) || Boolean(destFl)))),
       };
     }
 
@@ -1789,17 +1850,25 @@ export class CampusResQVoiceAssistant {
     const onlyStartMatch = norm.match(/\b(?:start\s+from|set\s+start\s+(?:to|at|as)?|i\s+am\s+(?:in|at))\s+(.+)$/);
     if (onlyStartMatch) {
       const startPart = onlyStartMatch[1].trim();
-      const startB = this.resolveBuilding(venue, null, startPart);
-      const startFl = startB ? this.resolveFloorChoice(startB, null, null, startPart) : undefined;
-      const startSp = this.resolveSpace(venue, null, startPart, startB?.id, startFl?.id);
+      const startCtx = this.resolveBuildingAndFloorContext(venue, null, startPart, venue.state.focusedBuildingId);
+      const startB = startCtx.building;
+      const startFl = startCtx.floor;
+      const startSp = this.resolveSpace(
+        venue,
+        null,
+        startPart,
+        startB?.id,
+        startFl && startFl.id !== "all" ? startFl.id : undefined
+      );
       if (startSp) {
+        const flName = startB?.floors.find((f) => f.id === startSp.floorId)?.name;
         return {
           action: "set_start",
           startBuildingId: startB?.id || startSp.buildingId,
           startFloorId: startFl?.id || startSp.floorId,
           startSpaceId: startSp.id,
           startSpaceQuery: startPart,
-          reply: `Start location set to ${startSp.name}. Where would you like to go?`,
+          reply: `Start location set to ${startSp.name}${flName ? ` (${flName})` : ""}. Where would you like to go?`,
         };
       }
     }
@@ -2002,7 +2071,12 @@ export class CampusResQVoiceAssistant {
         return "I couldn't find that starting room. Please mention the room name or number, like Classroom 153 or Office 1.";
       }
       this.host.setStartLocation(sp.buildingId, sp.floorId, sp.id);
-      return `Start location set to ${sp.name}. Where would you like to go?`;
+      const bObj = venue.buildings.find((item) => item.id === sp.buildingId);
+      const flName =
+        (bObj?.floors.length || 0) >= 2
+          ? bObj?.floors.find((f) => f.id === sp.floorId)?.name
+          : undefined;
+      return `Start location set to ${sp.name}${flName ? ` (${flName})` : ""}. Where would you like to go?`;
     }
 
     if (cmd.action === "set_destination") {
@@ -2029,30 +2103,59 @@ export class CampusResQVoiceAssistant {
         return "Rescuer SOS Mode is active, so the victim's destination stays locked. Please select your building entrance to start rescue navigation.";
       }
 
-      const startB = this.resolveBuilding(venue, cmd.startBuildingId, cmd.startSpaceQuery || null);
-      const startSp = this.resolveSpace(
+      const startCtx = this.resolveBuildingAndFloorContext(
+        venue,
+        cmd.startBuildingId,
+        cmd.startSpaceQuery || null,
+        venue.state.focusedBuildingId
+      );
+      const startB = startCtx.building;
+      const startFlId =
+        cmd.startFloorId ||
+        (startCtx.floor && startCtx.floor.id !== "all" ? startCtx.floor.id : undefined);
+      let startSp = this.resolveSpace(
         venue,
         cmd.startSpaceId,
         cmd.startSpaceQuery,
         startB?.id,
-        cmd.startFloorId || undefined
+        startFlId
       );
+      if (!startSp && startB && startFlId && !/\d{2,}/.test(cmd.startSpaceQuery || "")) {
+        startSp =
+          venue.spaces.find((s) => s.buildingId === startB.id && s.floorId === startFlId) ||
+          venue.spaces.find((s) => s.id === startB.defaultStartSpaceId);
+      }
 
       if (startSp) {
         this.host.setStartLocation(startSp.buildingId, startSp.floorId, startSp.id);
       }
 
-      const destB = this.resolveBuilding(venue, cmd.destBuildingId, cmd.destSpaceQuery || cmd.buildingQuery);
+      const fallbackDestBId =
+        startSp?.buildingId || startB?.id || venue.state.startBuildingId || venue.state.focusedBuildingId;
+      const destCtx = this.resolveBuildingAndFloorContext(
+        venue,
+        cmd.destBuildingId,
+        cmd.destSpaceQuery || cmd.buildingQuery,
+        fallbackDestBId
+      );
+      const destB = destCtx.building;
+      const destFlId =
+        cmd.destFloorId ||
+        (destCtx.floor && destCtx.floor.id !== "all" ? destCtx.floor.id : undefined);
       let destSp = this.resolveSpace(
         venue,
         cmd.destSpaceId,
         cmd.destSpaceQuery,
         destB?.id,
-        cmd.destFloorId || undefined
+        destFlId
       );
 
-      // If user named a destination building without specifying a room (and didn't give an unknown room number),
-      // route to that building's default entrance/main room cleanly!
+      // If user named a destination floor or building without a specific room, pick a room on that exact floor!
+      if (!destSp && destB && destFlId) {
+        destSp = venue.spaces.find(
+          (s) => s.buildingId === destB.id && s.floorId === destFlId && s.name.trim().length > 1
+        );
+      }
       if (!destSp && destB && destB.defaultStartSpaceId && !/\d{2,}/.test(cmd.destSpaceQuery || "")) {
         destSp = venue.spaces.find((s) => s.id === destB.defaultStartSpaceId);
       }
@@ -2067,11 +2170,17 @@ export class CampusResQVoiceAssistant {
       const shouldStartWalk = cmd.autoStartWalk !== false;
       // Prepare route & visuals silently first; begin walking & nav speech ONLY after Friday stops talking
       const result = await this.host.generateAndStartNavigation(false);
+      const destFloorLabelForNeed =
+        (venue.buildings.find((b) => b.id === destSp.buildingId)?.floors.length || 0) >= 2
+          ? venue.buildings
+              .find((b) => b.id === destSp.buildingId)
+              ?.floors.find((f) => f.id === destSp.floorId)?.name
+          : undefined;
       if (!result.ok) {
         if (result.needsStart) {
           this.pendingQuestion = "start";
           this.pendingDestSpaceId = destSp.id;
-          return `Destination set to ${destSp.name}. Where are you starting from?`;
+          return `Destination set to ${destSp.name}${destFloorLabelForNeed ? ` (${destFloorLabelForNeed})` : ""}. Where are you starting from?`;
         }
         return result.error || "No safe route available; active hazards block the path.";
       }
@@ -2088,11 +2197,19 @@ export class CampusResQVoiceAssistant {
         };
       }
 
-      const startLabel =
-        startSp?.name ||
-        venue.spaces.find((s) => s.id === (venue.state.startSpaceId || venue.state.focusedSpaceId))?.name ||
-        "your current location";
-      return `Route ready: ${startLabel} to ${destSp.name}. ${
+      const activeStartSp =
+        startSp ||
+        venue.spaces.find((s) => s.id === (venue.state.startSpaceId || venue.state.focusedSpaceId));
+      const startLabel = activeStartSp?.name || "your current location";
+      const getFloorLabel = (bId?: string, fId?: string) =>
+        venue.buildings.find((b) => b.id === bId)?.floors.find((f) => f.id === fId)?.name;
+      const startFloorLabel = getFloorLabel(activeStartSp?.buildingId, activeStartSp?.floorId);
+      const destFloorLabel = getFloorLabel(destSp.buildingId, destSp.floorId);
+      const showFloors =
+        (startFloorLabel && destFloorLabel && startFloorLabel !== destFloorLabel) ||
+        Boolean(destFlId && destFloorLabel);
+
+      return `Route ready: ${startLabel}${showFloors && startFloorLabel ? ` (${startFloorLabel})` : ""} to ${destSp.name}${showFloors && destFloorLabel ? ` (${destFloorLabel})` : ""}. ${
         shouldStartWalk ? "Starting now." : "Ready when you say proceed."
       }`;
     }
