@@ -52,7 +52,8 @@ export function registerCampusOfflineWorker(): void {
   if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) return;
   if (typeof window === "undefined") return;
   try {
-    navigator.serviceWorker.register("/sw.js").catch(() => {
+    const swUrl = new URL("/sw.js", window.location.origin).href;
+    navigator.serviceWorker.register(swUrl).catch(() => {
       // Non-fatal in environments blocking service workers
     });
   } catch {
