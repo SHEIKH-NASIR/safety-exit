@@ -41,6 +41,11 @@ export function getBackendApiCandidateUrls(endpointPath: string): string[] {
     } catch {
       // ignore invalid URL
     }
+  } else if (
+    typeof window !== "undefined" &&
+    window.location.hostname === "safety-exit.onrender.com"
+  ) {
+    urls.push(`https://safety-exit-api.onrender.com${normalizedPath}`);
   }
 
   if (!urls.includes(normalizedPath)) {

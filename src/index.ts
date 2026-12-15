@@ -269,7 +269,14 @@ async function resolveMapDataOptions(): Promise<TGetMapDataOptions> {
     (window as any).MAPPEDIN_AUTH_URL;
 
   const candidateUrls: string[] = [];
-  if (configuredAuthUrl) candidateUrls.push(configuredAuthUrl);
+  if (configuredAuthUrl) {
+    candidateUrls.push(configuredAuthUrl);
+  } else if (
+    typeof window !== "undefined" &&
+    window.location.hostname === "safety-exit.onrender.com"
+  ) {
+    candidateUrls.push("https://safety-exit-api.onrender.com/api/mappedin-token");
+  }
   candidateUrls.push("/api/mappedin-token");
   if (typeof window !== "undefined" && window.location.hostname === "localhost") {
     candidateUrls.push("http://localhost:3000/api/mappedin-token");
@@ -4686,6 +4693,17 @@ async function init(mapDataOptions: TGetMapDataOptions) {
   if (offlinePillEl && !offlinePillEl.dataset.bound) {
     offlinePillEl.dataset.bound = "1";
     offlinePillEl.addEventListener("click", () => showOfflineFallbackOverlay("Offline Campus Evacuation & Queued SOS"));
+    // Pre-warm backend API container once on initial load so AI/SOS responds immediately
+    try {
+      const warmBase =
+        (process.env.MAPPEDIN_AUTH_URL as string) ||
+        (window.location.hostname === "safety-exit.onrender.com"
+          ? "https://safety-exit-api.onrender.com/api/mappedin-token"
+          : "");
+      if (warmBase) {
+        fetch(`${new URL(warmBase).origin}/healthz`).catch(() => {});
+      }
+    } catch {}
   }
   window.addEventListener("offline", () => updateOfflineIndicator());
   window.addEventListener("campusresq-offline-queue-changed", () => updateOfflineIndicator());

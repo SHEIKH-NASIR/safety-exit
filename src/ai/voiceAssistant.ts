@@ -192,6 +192,7 @@ function normalizeRoomPhonetics(text: string): string {
 function stripFridayWake(text: string): string {
   return text
     .replace(/^(?:(?:okay|ok|hey|hi|hello)\s+)?friday\b[,:\s]*/i, "")
+    .replace(/(?:\s+(?:in|to|for|with|please))?\s*\bfriday\b[,:\s]*$/i, "")
     .trim();
 }
 
@@ -619,7 +620,7 @@ export class CampusResQVoiceAssistant {
   }
 
   private static readonly FULL_REMOVE_NAV_RE =
-    /\b(remove(?:\s+(?:the\s+)?(?:whole|all|entire|full))?\s+(?:navigation|route)|stop\s+and\s+(?:remove|clear|delete|reset)\b.*\b(?:navigation|route|everything)\b|cancel(?:\s+(?:the\s+)?(?:whole|all|entire|full))?\s+(?:route|navigation)|clear(?:\s+(?:the\s+)?(?:whole|all|entire|full))?\s+(?:route|navigation|everything)|stop\s+(?:the\s+)?(?:whole|all|entire|full)\s+navigation|stop\s+navigation|delete(?:\s+(?:the\s+)?(?:whole|entire|full))?\s+(?:route|navigation)|reset(?:\s+(?:the\s+)?(?:whole|entire|full))?\s+(?:navigation|route)|exit\s+navigation|end\s+navigation)\b/;
+    /\b(remove\s+(?:(?:the|my|this|all|whole|entire|full)\s+)*(?:navigation|route|directions)|stop\s+and\s+(?:remove|clear|delete|reset)\b.*\b(?:navigation|route|directions|everything)\b|cancel\s+(?:(?:the|my|this|all|whole|entire|full)\s+)*(?:route|navigation|directions)|clear\s+(?:(?:the|my|this|all|whole|entire|full)\s+)*(?:route|navigation|directions|everything)|stop\s+(?:(?:the|my|this|all|whole|entire|full)\s+)+(?:navigation|route|directions)|stop\s+navigation|delete\s+(?:(?:the|my|this|all|whole|entire|full)\s+)*(?:route|navigation|directions)|reset\s+(?:(?:the|my|this|all|whole|entire|full)\s+)*(?:navigation|route|directions)|exit\s+navigation|end\s+navigation)\b/;
 
   private static readonly SLEEP_LISTEN_RE =
     /\b(stop\s+listening|mute\s+yourself|go\s+to\s+sleep|sleep\s+mode|don\s*t\s+listen|do\s+not\s+listen|pause\s+listening)\b/;
@@ -1161,7 +1162,7 @@ export class CampusResQVoiceAssistant {
           !/\bfriday\b/i.test(clean) &&
           (!parsed ||
             (parsed.action === "chat" &&
-              /\b(didn'?t\s+(?:quite\s+)?(?:catch|understand)|could\s+not\s+understand|can'?t\s+understand|not\s+understand|could you\s+(?:please\s+)?repeat|say that again|not\s+sure\s+what\s+you)\b/i.test(
+              /\b(didn'?t\s+(?:quite\s+)?(?:catch|understand)|could\s+not\s+(?:quite\s+)?understand|can'?t\s+(?:quite\s+)?understand|not\s+(?:quite\s+)?understand|could you\s+(?:please\s+)?repeat|say that again|not\s+sure\s+what\s+you)\b/i.test(
                 parsed.reply || ""
               )));
         if (isNonAnswerVoiceNoise) {
