@@ -33,6 +33,7 @@ export interface AiVenueSnapshot {
     rescuerActive: boolean;
     isNavigating: boolean;
     isPaused?: boolean;
+    hasPreparedRoute?: boolean;
   };
 }
 
@@ -121,10 +122,24 @@ const FEMALE_VOICE_RANK_RES: RegExp[] = [
   /\bgoogle\b.*\bfemale\b/i,
 ];
 
+let cachedFemaleVoice: SpeechSynthesisVoice | null = null;
+let cachedFemaleVoiceCount = -1;
+let voiceListenerBound = false;
+
 export function pickFridayFemaleVoice(): SpeechSynthesisVoice | null {
   if (typeof window === "undefined" || !("speechSynthesis" in window)) return null;
+  if (!voiceListenerBound && typeof window.speechSynthesis.addEventListener === "function") {
+    voiceListenerBound = true;
+    window.speechSynthesis.addEventListener("voiceschanged", () => {
+      cachedFemaleVoice = null;
+      cachedFemaleVoiceCount = -1;
+    });
+  }
   const voices = window.speechSynthesis.getVoices?.() || [];
   if (voices.length === 0) return null;
+  if (cachedFemaleVoice && cachedFemaleVoiceCount === voices.length && voices.includes(cachedFemaleVoice)) {
+    return cachedFemaleVoice;
+  }
 
   const enVoices = voices.filter((v) => /^en\b/i.test(v.lang || ""));
   const pool = enVoices.length > 0 ? enVoices : voices;
@@ -134,12 +149,22 @@ export function pickFridayFemaleVoice(): SpeechSynthesisVoice | null {
   // Prefer Microsoft Natural voices (Edge) or local offline OS female voices (never stall in Chrome)
   for (const re of FEMALE_VOICE_RANK_RES) {
     const localMatch = candidates.find((v) => v.localService && re.test(v.name || ""));
-    if (localMatch) return localMatch;
+    if (localMatch) {
+      cachedFemaleVoice = localMatch;
+      cachedFemaleVoiceCount = voices.length;
+      return localMatch;
+    }
     const anyMatch = candidates.find((v) => re.test(v.name || ""));
-    if (anyMatch) return anyMatch;
+    if (anyMatch) {
+      cachedFemaleVoice = anyMatch;
+      cachedFemaleVoiceCount = voices.length;
+      return anyMatch;
+    }
   }
 
-  return nonMalePool.find((v) => v.localService) || nonMalePool[0] || null;
+  cachedFemaleVoice = nonMalePool.find((v) => v.localService) || nonMalePool[0] || null;
+  cachedFemaleVoiceCount = voices.length;
+  return cachedFemaleVoice;
 }
 
 type FaceMood = "idle" | "listening" | "thinking" | "speaking" | "alert";
@@ -549,6 +574,9 @@ export class CampusResQVoiceAssistant {
       div.innerHTML = `<b>Friday:</b> ${this.escapeHtml(text)}`;
     }
     this.logEl.appendChild(div);
+    while (this.logEl.children.length > 36) {
+      this.logEl.firstElementChild?.remove();
+    }
     this.logEl.scrollTop = this.logEl.scrollHeight;
   }
 
@@ -1024,12 +1052,12 @@ export class CampusResQVoiceAssistant {
     }
 
     if (
-      venue.state.isPaused &&
-      /\b(proceed|resume|continue|go again|keep going|restart|go ahead)\b/.test(stripped)
+      (venue.state.isPaused || venue.state.hasPreparedRoute) &&
+      /\b(proceed|resume|continue|go again|keep going|restart|go ahead|start walk|begin walk)\b/.test(stripped)
     ) {
       return {
         action: "resume_navigation",
-        reply: "Resuming navigation.",
+        reply: venue.state.isPaused ? "Resuming navigation." : "Starting walk now.",
         _matchedLocal: true,
       };
     }
@@ -1194,6 +1222,9 @@ export class CampusResQVoiceAssistant {
 
     this.appendMessage("AI", finalReply);
     this.history.push({ role: "assistant", text: finalReply });
+    if (this.history.length > 12) {
+      this.history = this.history.slice(-12);
+    }
     await this.speakReply(finalReply);
     if (postAction && speechToken === this.bargeInAbortToken && !this.sleepMode) {
       postAction();
@@ -1668,14 +1699,15 @@ export class CampusResQVoiceAssistant {
       }
     }
 
-    // 0. Mid-navigation Resume / Proceed / Continue
+    // 0. Mid-navigation Resume / Proceed / Continue (also starts a prepared/filled route!)
     if (
-      (venue.state.isPaused && /\b(proceed|resume|continue|go again|keep going|restart|go ahead)\b/.test(norm)) ||
+      ((venue.state.isPaused || venue.state.hasPreparedRoute) &&
+        /\b(proceed|resume|continue|go again|keep going|restart|go ahead|start walk|begin walk)\b/.test(norm)) ||
       /\b(resume navigation|proceed navigation|continue navigation|resume walk|proceed again)\b/.test(norm)
     ) {
       return {
         action: "resume_navigation",
-        reply: "Resuming navigation from where we paused.",
+        reply: venue.state.isPaused ? "Resuming navigation from where we paused." : "Starting walk now.",
       };
     }
 
@@ -1780,6 +1812,88 @@ export class CampusResQVoiceAssistant {
             reply: fl.note || `Opening ${fl.label} in ${pendingBuilding.name} and zooming in.`,
           };
         }
+      }
+    }
+
+    // 4c. Fill / Set / Select Start & Destination (prepare route without auto-walking so user can review/proceed)
+    const fillBothMatch = norm.match(
+      /\b(?:fill|set|select|put|enter|choose|keep)\s+(?:the\s+)?start(?:ing)?(?:\s+location|\s+point|\s+room)?\s+(?:to|at|as)?\s*(.+?)\s+(?:and\s+)?(?:the\s+)?dest(?:ination)?(?:\s+location|\s+point|\s+room)?\s+(?:to|at|as)?\s*(.+)$/
+    );
+    if (fillBothMatch) {
+      const sQuery = fillBothMatch[1].trim();
+      const dQuery = fillBothMatch[2].replace(/\band\s+(?:then\s+)?(?:proceed|start|prepare)\b.*$/, "").trim();
+      const startCtx = this.resolveBuildingAndFloorContext(venue, null, sQuery, venue.state.focusedBuildingId);
+      const startB = startCtx.building;
+      const startFl = startCtx.floor;
+      const startSp = this.resolveSpace(
+        venue,
+        null,
+        sQuery,
+        startB?.id,
+        startFl && startFl.id !== "all" ? startFl.id : undefined
+      );
+
+      const fallbackDestBId =
+        startSp?.buildingId || startB?.id || venue.state.startBuildingId || venue.state.focusedBuildingId;
+      const destCtx = this.resolveBuildingAndFloorContext(venue, null, dQuery, fallbackDestBId);
+      const destB = destCtx.building;
+      const destFl = destCtx.floor;
+      const destSp = this.resolveSpace(
+        venue,
+        null,
+        dQuery,
+        destB?.id,
+        destFl && destFl.id !== "all" ? destFl.id : undefined
+      );
+
+      if (startSp || destSp || (destB && destFl)) {
+        const autoWalkAfterFill = /\b(?:and\s+(?:then\s+)?(?:proceed|start\s+walk|go\s+now))\b/.test(norm);
+        return {
+          action: "navigate",
+          startBuildingId: startB?.id || startSp?.buildingId || null,
+          startFloorId: startFl?.id || startSp?.floorId || null,
+          startSpaceId: startSp?.id || null,
+          startSpaceQuery: sQuery,
+          destBuildingId: destB?.id || destSp?.buildingId || null,
+          destFloorId: destFl?.id || destSp?.floorId || null,
+          destSpaceId: destSp?.id || null,
+          destSpaceQuery: dQuery,
+          autoStartWalk: autoWalkAfterFill,
+          reply: "Filling your start and destination locations.",
+          _matchedLocal: true,
+        };
+      }
+    }
+
+    const fillOnlyDestMatch = norm.match(
+      /\b(?:fill|set|select|put|enter|choose)\s+(?:the\s+)?dest(?:ination)?(?:\s+location|\s+point|\s+room)?\s+(?:to|at|as)?\s*(.+)$/
+    );
+    if (fillOnlyDestMatch) {
+      const dQuery = fillOnlyDestMatch[1].trim();
+      const destCtx = this.resolveBuildingAndFloorContext(
+        venue,
+        null,
+        dQuery,
+        venue.state.startBuildingId || venue.state.focusedBuildingId
+      );
+      const destB = destCtx.building;
+      const destFl = destCtx.floor;
+      const destSp = this.resolveSpace(
+        venue,
+        null,
+        dQuery,
+        destB?.id,
+        destFl && destFl.id !== "all" ? destFl.id : undefined
+      );
+      if (destSp) {
+        return {
+          action: "set_destination",
+          destBuildingId: destB?.id || destSp.buildingId,
+          destFloorId: destFl?.id || destSp.floorId,
+          destSpaceId: destSp.id,
+          destSpaceQuery: dQuery,
+          reply: `Destination filled as ${destSp.name}.`,
+        };
       }
     }
 
@@ -2083,19 +2197,31 @@ export class CampusResQVoiceAssistant {
       if (venue.state.rescuerActive) {
         return "Destination is locked to the SOS victim's location in Rescuer Mode.";
       }
-      const b = this.resolveBuilding(venue, cmd.destBuildingId || cmd.buildingId, cmd.buildingQuery);
+      const destCtx = this.resolveBuildingAndFloorContext(
+        venue,
+        cmd.destBuildingId || cmd.buildingId,
+        cmd.destSpaceQuery || cmd.buildingQuery,
+        venue.state.startBuildingId || venue.state.focusedBuildingId
+      );
+      const b = destCtx.building;
+      const flId = cmd.destFloorId || (destCtx.floor && destCtx.floor.id !== "all" ? destCtx.floor.id : undefined);
       const sp = this.resolveSpace(
         venue,
         cmd.destSpaceId,
         cmd.destSpaceQuery,
         b?.id,
-        cmd.destFloorId || undefined
+        flId
       );
       if (!sp) {
         return "I couldn't find that destination room. Try a room number or professor name like Dr. Smith.";
       }
       this.host.setDestinationLocation(sp.buildingId, sp.floorId, sp.id);
-      return `Destination set to ${sp.name}.`;
+      const bObj = venue.buildings.find((item) => item.id === sp.buildingId);
+      const flName =
+        (bObj?.floors.length || 0) >= 2
+          ? bObj?.floors.find((f) => f.id === sp.floorId)?.name
+          : undefined;
+      return `Destination filled: ${sp.name}${flName ? ` (${flName})` : ""}. Tap Generate Route or say proceed.`;
     }
 
     if (cmd.action === "navigate") {
@@ -2209,8 +2335,8 @@ export class CampusResQVoiceAssistant {
         (startFloorLabel && destFloorLabel && startFloorLabel !== destFloorLabel) ||
         Boolean(destFlId && destFloorLabel);
 
-      return `Route ready: ${startLabel}${showFloors && startFloorLabel ? ` (${startFloorLabel})` : ""} to ${destSp.name}${showFloors && destFloorLabel ? ` (${destFloorLabel})` : ""}. ${
-        shouldStartWalk ? "Starting now." : "Ready when you say proceed."
+      return `${shouldStartWalk ? "Route ready" : "Filled"}: ${startLabel}${showFloors && startFloorLabel ? ` (${startFloorLabel})` : ""} to ${destSp.name}${showFloors && destFloorLabel ? ` (${destFloorLabel})` : ""}. ${
+        shouldStartWalk ? "Starting now." : "Tap Start Walk or say proceed."
       }`;
     }
 
@@ -2268,9 +2394,10 @@ export class CampusResQVoiceAssistant {
 
     if (cmd.action === "resume_navigation") {
       const hasPrepared =
-        typeof window !== "undefined" &&
-        Array.isArray((window as any).positions) &&
-        (window as any).positions.length > 0;
+        Boolean(venue.state.hasPreparedRoute) ||
+        (typeof window !== "undefined" &&
+          Array.isArray((window as any).positions) &&
+          (window as any).positions.length > 0);
       if (!venue.state.isPaused && !hasPrepared) {
         return "No paused navigation to resume.";
       }

@@ -1445,13 +1445,20 @@ function speakInstruction(text: string, opts?: { buzz?: boolean }) {
 
     const bag: any[] = ((window as any).__campusResqUtterances =
       (window as any).__campusResqUtterances || []);
+    if (bag.length >= 6) {
+      bag.splice(0, bag.length - 5);
+    }
     bag.push(utterance);
+    let cleaned = false;
     const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
       const idx = bag.indexOf(utterance);
       if (idx >= 0) bag.splice(idx, 1);
     };
     utterance.onend = cleanup;
     utterance.onerror = cleanup;
+    setTimeout(cleanup, 12000);
 
     window.speechSynthesis.speak(utterance);
   }
@@ -4742,64 +4749,67 @@ async function init(mapDataOptions: TGetMapDataOptions) {
 
   let lastFocusedSpaceId: string | null = null;
 
-  new CampusResQVoiceAssistant({
-    getVenueSnapshot: () => {
-      const buildings = CONFIGURED_BUILDINGS.map((b) => ({
-        id: b.id,
-        name: b.name,
-        shortName: b.shortName,
-        floors: b.floors || [{ id: b.floorId, name: b.floorName }],
-        defaultStartSpaceId: b.defaultStartSpaceId,
-        defaultEndTargetId: b.defaultEndTargetId,
-      }));
-      const spaces = mapData
-        .getByType("space")
-        .filter((s) => s.name && s.name.trim().length > 0)
-        .map((s) => {
-          const flId = typeof (s as any).floor === "string" ? (s as any).floor : (s as any).floor?.id || "";
-          const bInfo = getBuildingInfo(flId, floorToBuilding);
-          return {
-            id: s.id,
-            name: s.name.trim(),
-            floorId: flId,
-            buildingId: bInfo?.buildingId || currentStartBuildingId,
-          };
-        });
-      for (const ext of exitRegistry.getExteriorEntrances()) {
-        if (ext.spaceId && ext.name) {
-          const exists = spaces.some(
-            (s) => s.id === ext.spaceId && s.name.toLowerCase() === ext.name.toLowerCase()
-          );
-          if (!exists) {
-            spaces.push({
-              id: ext.spaceId,
-              name: ext.name,
-              floorId: ext.floorId,
-              buildingId: ext.buildingId,
-            });
-          }
-        }
-      }
+  const cachedAiBuildings = CONFIGURED_BUILDINGS.map((b) => ({
+    id: b.id,
+    name: b.name,
+    shortName: b.shortName,
+    floors: b.floors || [{ id: b.floorId, name: b.floorName }],
+    defaultStartSpaceId: b.defaultStartSpaceId,
+    defaultEndTargetId: b.defaultEndTargetId,
+  }));
+  const cachedAiSpaces = mapData
+    .getByType("space")
+    .filter((s) => s.name && s.name.trim().length > 0)
+    .map((s) => {
+      const flId = typeof (s as any).floor === "string" ? (s as any).floor : (s as any).floor?.id || "";
+      const bInfo = getBuildingInfo(flId, floorToBuilding);
       return {
-        buildings,
-        spaces,
-        professors,
-        state: {
-          focusedBuildingId: currentStartBuildingId,
-          focusedFloorId: currentStartFloorId,
-          focusedSpaceId: lastFocusedSpaceId || undefined,
-          startBuildingId: currentStartBuildingId,
-          startFloorId: currentStartFloorId,
-          startSpaceId: startSpaceSelector.value,
-          destBuildingId: currentDestBuildingId,
-          destFloorId: currentDestFloorId,
-          destSpaceId: endSpaceSelector.value,
-          rescuerActive: rescuerSession.isActive,
-          isNavigating: fakePositionUpdater.isRunning(),
-          isPaused: fakePositionUpdater.isPaused(),
-        },
+        id: s.id,
+        name: s.name.trim(),
+        floorId: flId,
+        buildingId: bInfo?.buildingId || currentStartBuildingId,
       };
-    },
+    });
+  for (const ext of exitRegistry.getExteriorEntrances()) {
+    if (ext.spaceId && ext.name) {
+      const exists = cachedAiSpaces.some(
+        (s) => s.id === ext.spaceId && s.name.toLowerCase() === ext.name.toLowerCase()
+      );
+      if (!exists) {
+        cachedAiSpaces.push({
+          id: ext.spaceId,
+          name: ext.name,
+          floorId: ext.floorId,
+          buildingId: ext.buildingId,
+        });
+      }
+    }
+  }
+
+  new CampusResQVoiceAssistant({
+    getVenueSnapshot: () => ({
+      buildings: cachedAiBuildings,
+      spaces: cachedAiSpaces,
+      professors,
+      state: {
+        focusedBuildingId: currentStartBuildingId,
+        focusedFloorId: currentStartFloorId,
+        focusedSpaceId: lastFocusedSpaceId || undefined,
+        startBuildingId: currentStartBuildingId,
+        startFloorId: currentStartFloorId,
+        startSpaceId: startSpaceSelector.value,
+        destBuildingId: currentDestBuildingId,
+        destFloorId: currentDestFloorId,
+        destSpaceId: endSpaceSelector.value,
+        rescuerActive: rescuerSession.isActive,
+        isNavigating: fakePositionUpdater.isRunning(),
+        isPaused: fakePositionUpdater.isPaused(),
+        hasPreparedRoute:
+          Array.isArray(positions) &&
+          positions.length > 0 &&
+          !fakePositionUpdater.isRunning(),
+      },
+    }),
     focusBuilding: async (buildingId: string) => {
       try {
         await (mapView as any).StackedMaps?.collapse?.();
@@ -5817,8 +5827,6 @@ async function init(mapDataOptions: TGetMapDataOptions) {
           coord.latitude,
           coord.longitude
         );
-
-        console.log("🔍 Next in queue:", instruction, "distance:", dist, "m");
 
         const PASS_RADIUS = 12;
         const triggerRadius = /^(turn left|turn right|take|enter|exit|pass)/i.test(instruction)
