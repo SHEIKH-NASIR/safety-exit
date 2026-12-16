@@ -207,6 +207,7 @@ function normalizeText(raw: string): string {
     .replace(/\bprof\./g, "prof")
     .replace(/['’]/g, "")
     .replace(/[^\w\s-]/g, " ")
+    .replace(/\bim(?=\s+(?:in|at|on|near|by|stuck|trapped|lost|going|trying|looking|here|there|from|outside|inside))\b/g, "i am")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -245,28 +246,46 @@ function normalizeSpokenNumbers(text: string): string {
 }
 
 const MOBILE_KEYWORD_HINT_RE =
-  /\b(friday|waterloo|school|office|classroom|kitchen|bed\s*room|bedroom|porch|posh|level|floor|exit|sos|stuck|stop|pause|proceed|resume|remove|clear|fill|set|navigate|focus|principal)\b/i;
+  /\b(friday|waterloo|school|office|classroom|kitchen|lab|washroom|restroom|canteen|cafeteria|lobby|library|meeting|music|staff|bed\s*room|bedroom|porch|posh|level|floor|exit|sos|stuck|stop|pause|proceed|resume|remove|clear|fill|set|navigate|focus|principal)\b/i;
 
 function isMobileVoiceDevice(): boolean {
   if (typeof navigator === "undefined") return false;
   return /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || "");
 }
 
-function pickBestSpeechAlternative(result: any): { transcript: string; confidence: number } {
+function pickBestSpeechAlternative(result: any, venue?: AiVenueSnapshot): { transcript: string; confidence: number } {
   const len = typeof result?.length === "number" ? result.length : 1;
-  let bestTranscript = result?.[0]?.transcript?.trim() || "";
-  let bestConfidence = typeof result?.[0]?.confidence === "number" ? result[0].confidence : 1;
+  const bestTranscript = result?.[0]?.transcript?.trim() || "";
+  const bestConfidence = typeof result?.[0]?.confidence === "number" ? result[0].confidence : 1;
   if (len <= 1) {
     return { transcript: bestTranscript, confidence: bestConfidence };
   }
-  for (let i = 0; i < len; i++) {
+  const hasVenueNameMatch = (txt: string): boolean => {
+    if (MOBILE_KEYWORD_HINT_RE.test(txt)) return true;
+    if (!venue) return false;
+    const norm = txt.toLowerCase();
+    return (
+      venue.buildings.some((b) => norm.includes(b.name.toLowerCase()) || norm.includes(b.shortName.toLowerCase())) ||
+      venue.spaces.some((s) => s.name.length >= 3 && norm.includes(s.name.toLowerCase()))
+    );
+  };
+  // Always keep alt[0] if it already matches a venue room/keyword OR has high confidence (>= 0.72)
+  if (hasVenueNameMatch(bestTranscript) || bestConfidence >= 0.72) {
+    return { transcript: bestTranscript, confidence: bestConfidence };
+  }
+  for (let i = 1; i < len; i++) {
     const alt = result?.[i];
     const txt = alt?.transcript?.trim();
     if (!txt) continue;
-    if (MOBILE_KEYWORD_HINT_RE.test(txt)) {
+    const altConf = typeof alt?.confidence === "number" ? alt.confidence : 0;
+    // Do not override alt[0] with near-zero confidence noise guesses
+    if (altConf > 0 && bestConfidence > 0 && altConf < bestConfidence * 0.35) {
+      continue;
+    }
+    if (hasVenueNameMatch(txt)) {
       return {
         transcript: txt,
-        confidence: typeof alt?.confidence === "number" && alt.confidence > 0 ? alt.confidence : bestConfidence,
+        confidence: altConf > 0 ? altConf : bestConfidence,
       };
     }
   }
@@ -328,6 +347,20 @@ export class CampusResQVoiceAssistant {
       window.speechSynthesis.addEventListener?.("voiceschanged", () => {
         window.speechSynthesis.getVoices?.();
       });
+    }
+    // Pre-warm backend API (prevents cold-start delay when Render Free service was sleeping)
+    this.warmupBackend();
+  }
+
+  private warmupBackend() {
+    if (typeof fetch !== "function" || typeof window === "undefined") return;
+    try {
+      const urls = getBackendApiCandidateUrls("/healthz");
+      if (urls[0]) {
+        void fetch(urls[0], { method: "GET" }).catch(() => {});
+      }
+    } catch {
+      // Non-fatal
     }
   }
 
@@ -737,7 +770,7 @@ export class CampusResQVoiceAssistant {
       CampusResQVoiceAssistant.FULL_REMOVE_NAV_RE.test(norm) ||
       CampusResQVoiceAssistant.SLEEP_LISTEN_RE.test(norm) ||
       CampusResQVoiceAssistant.WAKE_LISTEN_RE.test(norm) ||
-      /\b(stop|pause|wait|hold on|proceed|resume|continue|remove|clear|cancel|delete|start\s+(?:the\s+)?(?:navigation|nav|route|walk)|sos|stuck|trapped|nearest exit|safe exit|focus|floor|level|start from|go to|navigate|take me)\b/.test(
+      /\b(stop|pause|wait|hold on|proceed|resume|continue|remove|clear|cancel|delete|start\s+(?:the\s+)?(?:navigation|nav|route|walk)|sos|stuck|trapped|nearest exit|safe exit|focus|floor|level|start from|go to|navigate|take me|i\s+am\s+(?:in|at)|set\s+start|hello|hi|hey|lab|kitchen|office|classroom|bedroom|bed\s*room|porch|posh|waterloo|school)\b/.test(
         norm
       );
 
@@ -801,14 +834,14 @@ export class CampusResQVoiceAssistant {
 
     rec.onresult = (event: any) => {
       const result = event?.results?.[event.results.length - 1];
-      const picked = pickBestSpeechAlternative(result);
+      const venue = this.host.getVenueSnapshot();
+      const picked = pickBestSpeechAlternative(result, venue);
       const transcript = picked.transcript;
       const confidence = picked.confidence;
       if (!transcript || this.isNavSpeechEcho(transcript)) return;
       this.consecutiveMicErrors = 0;
       this.consecutiveNoSpeech = 0;
 
-      const venue = this.host.getVenueSnapshot();
       const isBusyOrNav =
         this.isSpeaking ||
         venue.state.isNavigating ||
@@ -973,6 +1006,7 @@ export class CampusResQVoiceAssistant {
     this.consecutiveNoSpeech = 0;
     this.sleepMode = false;
     this.wantsContinuousListen = true;
+    this.setMood("listening", "Starting mic...");
     this.tryResumeListening();
   }
 
@@ -2227,11 +2261,13 @@ export class CampusResQVoiceAssistant {
         reply: "Standing by.",
       };
     }
-    // Pure standalone greetings only (never intercept "Friday, what is ..." general questions!)
+    // Pure standalone greetings only (including repeated "Hello Friday hello Friday" right when mic opens!)
+    const hasGreetingToken = /\b(?:hello|hi|hey|good morning|good afternoon|good evening)\b/.test(rawNorm);
     const isPureGreeting =
-      /^(?:(?:okay|ok|hey|hi|hello|good morning|good afternoon|good evening)\s*)*(?:ai|friday|there)?\s*(?:hello|hi|hey)?$/.test(
+      hasGreetingToken &&
+      /^(?:(?:okay|ok|hey|hi|hello|good morning|good afternoon|good evening|ai|friday|there)\b\s*)+$/.test(
         rawNorm
-      ) && rawNorm.length > 0;
+      );
     if (isPureGreeting) {
       return {
         action: "chat",
