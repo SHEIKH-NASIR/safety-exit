@@ -111,14 +111,16 @@ interface ParsedAiCommand {
 }
 
 const MALE_VOICE_HINT_RE =
-  /\b(david|mark|guy|george|daniel|ryan|christopher|eric|roger|steffan|andrew|brian|richard|sean|ravi|prabhat|liam|connor|james|william|thomas|fred|oliver|arthur|benjamin|male)\b/i;
+  /\b(david|mark|guy|george|daniel|ryan|christopher|eric|roger|steffan|andrew|brian|richard|sean|ravi|prabhat|liam|connor|james|william|thomas|fred|oliver|arthur|benjamin|male|iom|iol|iog|tpe|gbd|rjs)\b|(?:^|[-_])(?:iom|iol|iog|tpe|gbd|end)(?:[-_]|$)/i;
 
 const FEMALE_VOICE_RANK_RES: RegExp[] = [
   /\b(aria|jenny|ava|emma|michelle|ana|sonia|libby|natasha|clara|neerja|heera)\b.*\bnatural\b/i,
   /\b(zira|hazel|susan|catherine|samantha|victoria|karen|moira|veena|tessa|fiona|kate|serena|linda)\b/i,
   /\b(aria|jenny|ava|emma|michelle|ana|sonia|libby|natasha|clara|neerja|heera)\b/i,
+  /(?:[-_])(?:sfg|tpf|iob|tpd|ene|enc|gbb|gbc|sfb)(?:[-_]|$)/i,
   /\bfemale\b/i,
   /\bgoogle\s+us\s+english\b/i,
+  /\benglish\s+(?:united\s+states|india|united\s+kingdom)\b/i,
   /\bgoogle\b.*\bfemale\b/i,
 ];
 
@@ -143,26 +145,35 @@ export function pickFridayFemaleVoice(): SpeechSynthesisVoice | null {
 
   const enVoices = voices.filter((v) => /^en\b/i.test(v.lang || ""));
   const pool = enVoices.length > 0 ? enVoices : voices;
-  const nonMalePool = pool.filter((v) => !MALE_VOICE_HINT_RE.test(v.name || ""));
-  const candidates = nonMalePool.length > 0 ? nonMalePool : pool;
+  const voiceTag = (v: SpeechSynthesisVoice) => `${v.name || ""} ${(v as any).voiceURI || ""}`;
+  const nonMalePool = pool.filter((v) => !MALE_VOICE_HINT_RE.test(voiceTag(v)));
+  const baseCandidates = nonMalePool.length > 0 ? nonMalePool : pool;
+  const localCandidates = baseCandidates.filter((v) => v.localService);
+  // On mobile phones, cloud-only (localService=false) TTS voices frequently fail silently; strictly prefer local voices first
+  const searchPools =
+    isMobileVoiceDevice() && localCandidates.length > 0
+      ? [localCandidates, baseCandidates]
+      : [baseCandidates];
 
-  // Prefer Microsoft Natural voices (Edge) or local offline OS female voices (never stall in Chrome)
-  for (const re of FEMALE_VOICE_RANK_RES) {
-    const localMatch = candidates.find((v) => v.localService && re.test(v.name || ""));
-    if (localMatch) {
-      cachedFemaleVoice = localMatch;
-      cachedFemaleVoiceCount = voices.length;
-      return localMatch;
-    }
-    const anyMatch = candidates.find((v) => re.test(v.name || ""));
-    if (anyMatch) {
-      cachedFemaleVoice = anyMatch;
-      cachedFemaleVoiceCount = voices.length;
-      return anyMatch;
+  // Prefer Microsoft Natural voices (Edge) or local offline OS female voices (never stall in Chrome/Android)
+  for (const candPool of searchPools) {
+    for (const re of FEMALE_VOICE_RANK_RES) {
+      const localMatch = candPool.find((v) => v.localService && re.test(voiceTag(v)));
+      if (localMatch) {
+        cachedFemaleVoice = localMatch;
+        cachedFemaleVoiceCount = voices.length;
+        return localMatch;
+      }
+      const anyMatch = candPool.find((v) => re.test(voiceTag(v)));
+      if (anyMatch) {
+        cachedFemaleVoice = anyMatch;
+        cachedFemaleVoiceCount = voices.length;
+        return anyMatch;
+      }
     }
   }
 
-  cachedFemaleVoice = nonMalePool.find((v) => v.localService) || nonMalePool[0] || null;
+  cachedFemaleVoice = localCandidates[0] || nonMalePool[0] || null;
   cachedFemaleVoiceCount = voices.length;
   return cachedFemaleVoice;
 }
@@ -738,10 +749,14 @@ export class CampusResQVoiceAssistant {
     this.mobileSpeechUnlocked = true;
     if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
     try {
-      const warm = new SpeechSynthesisUtterance(" ");
-      warm.volume = 0;
-      warm.rate = 10;
-      window.speechSynthesis.speak(warm);
+      window.speechSynthesis.getVoices?.();
+      window.speechSynthesis.resume?.();
+      if (!window.speechSynthesis.speaking) {
+        const warm = new SpeechSynthesisUtterance("");
+        warm.volume = 0;
+        warm.rate = 1;
+        window.speechSynthesis.speak(warm);
+      }
     } catch {
       // Non-fatal
     }
@@ -997,10 +1012,13 @@ export class CampusResQVoiceAssistant {
 
       // Mobile shared audio hardware: stop recognition cleanly during TTS to avoid speaker echo & audio clipping.
       // Desktop: keep SpeechRecognition active during Friday's speech for hands-free barge-in.
-      if (isMobileVoiceDevice()) {
+      const isMobile = isMobileVoiceDevice();
+      let stoppedMobileMic = false;
+      if (isMobile) {
         if (this.isListening && this.recognition) {
           try {
             this.recognition.abort?.() || this.recognition.stop?.();
+            stoppedMobileMic = true;
           } catch {}
           this.isListening = false;
         }
@@ -1019,35 +1037,51 @@ export class CampusResQVoiceAssistant {
           window.speechSynthesis.resume?.();
         }
 
-        const startSpeak = () => {
+        const startSpeak = (allowCustomVoice = true) => {
           try {
             const utterance = new SpeechSynthesisUtterance(text);
-            const femaleVoice = pickFridayFemaleVoice();
+            const femaleVoice = allowCustomVoice ? pickFridayFemaleVoice() : null;
             if (femaleVoice) {
               utterance.voice = femaleVoice;
               utterance.lang = femaleVoice.lang || "en-US";
             } else {
               utterance.lang = "en-US";
             }
-            utterance.rate = 1.07;
-            utterance.pitch = femaleVoice ? 1.06 : 1.18;
+            utterance.volume = 1;
+            utterance.rate = isMobile ? 1.02 : 1.07;
+            utterance.pitch = femaleVoice ? 1.08 : 1.18;
 
             // Keep strong reference on window to avoid Chrome SpeechSynthesisUtterance GC bug
             const bag: any[] = ((window as any).__campusResqUtterances =
               (window as any).__campusResqUtterances || []);
             bag.push(utterance);
 
+            const speakStartedAt = Date.now();
             let settled = false;
             let watchdog: any = null;
-            const finish = () => {
+            const finish = (ev?: any) => {
               if (settled) return;
               settled = true;
               if (watchdog) clearTimeout(watchdog);
+              const idx = bag.indexOf(utterance);
+              if (idx >= 0) bag.splice(idx, 1);
+
+              // On mobile Chrome/Android, if a selected voice pack fails silently (<120ms for >12 chars),
+              // immediately retry once using default system TTS with warm female pitch.
+              const failedTooFast =
+                isMobile &&
+                allowCustomVoice &&
+                femaleVoice &&
+                text.length > 12 &&
+                (ev?.type === "error" || Date.now() - speakStartedAt < 120);
+              if (failedTooFast) {
+                startSpeak(false);
+                return;
+              }
+
               if (this.currentSpeakFinish === finish) {
                 this.currentSpeakFinish = null;
               }
-              const idx = bag.indexOf(utterance);
-              if (idx >= 0) bag.splice(idx, 1);
               this.lastSpokenReplyAt = Date.now();
               this.currentSpokenText = "";
               this.isSpeaking = false;
@@ -1059,7 +1093,7 @@ export class CampusResQVoiceAssistant {
                   this.setMood("listening", "Listening...");
                 } else {
                   this.setMood("idle", "Starting mic...");
-                  this.scheduleResumeListening(isMobileVoiceDevice() ? 380 : 120);
+                  this.scheduleResumeListening(isMobile ? 380 : 120);
                 }
               } else {
                 this.setMood("idle", "Ready for next command");
@@ -1068,9 +1102,12 @@ export class CampusResQVoiceAssistant {
             };
 
             this.currentSpeakFinish = finish;
-            watchdog = setTimeout(finish, Math.min(11000, Math.max(2500, text.length * 85)));
-            utterance.onend = finish;
-            utterance.onerror = finish;
+            watchdog = setTimeout(() => finish(), Math.min(11000, Math.max(2500, text.length * 85)));
+            utterance.onend = () => finish({ type: "end" });
+            utterance.onerror = () => finish({ type: "error" });
+            if (window.speechSynthesis.paused) {
+              window.speechSynthesis.resume?.();
+            }
             window.speechSynthesis.speak(utterance);
           } catch {
             this.currentSpeakFinish = null;
@@ -1081,10 +1118,16 @@ export class CampusResQVoiceAssistant {
           }
         };
 
-        if (hadActiveSpeech) {
-          setTimeout(startSpeak, 60);
+        // On mobile, allow Android/iOS AudioManager 220ms to release microphone capture before starting TTS playback
+        const startDelayMs = isMobile
+          ? Math.max(stoppedMobileMic ? 220 : 160, hadActiveSpeech ? 120 : 0)
+          : hadActiveSpeech
+          ? 60
+          : 0;
+        if (startDelayMs > 0) {
+          setTimeout(() => startSpeak(true), startDelayMs);
         } else {
-          startSpeak();
+          startSpeak(true);
         }
       } catch {
         this.currentSpeakFinish = null;
