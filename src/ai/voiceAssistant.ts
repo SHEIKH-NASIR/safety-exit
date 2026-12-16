@@ -286,6 +286,7 @@ export class CampusResQVoiceAssistant {
 
   private recognition: any = null;
   private isListening = false;
+  private intentionalMicAbort = false;
   private wantsContinuousListen = false;
   private resumeRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private isProcessingCommand = false;
@@ -736,14 +737,15 @@ export class CampusResQVoiceAssistant {
       CampusResQVoiceAssistant.FULL_REMOVE_NAV_RE.test(norm) ||
       CampusResQVoiceAssistant.SLEEP_LISTEN_RE.test(norm) ||
       CampusResQVoiceAssistant.WAKE_LISTEN_RE.test(norm) ||
-      /\b(stop|pause|wait|hold on|proceed|resume|continue|sos|stuck|trapped|nearest exit|safe exit|focus|floor|level|start from|go to|navigate|take me)\b/.test(
+      /\b(stop|pause|wait|hold on|proceed|resume|continue|remove|clear|cancel|delete|start\s+(?:the\s+)?(?:navigation|nav|route|walk)|sos|stuck|trapped|nearest exit|safe exit|focus|floor|level|start from|go to|navigate|take me)\b/.test(
         norm
       );
 
-    // While speaking or navigating, ignore any background chatter not addressed to Friday or a clear command
+    // While speaking or navigating, ignore random background chatter not addressed to Friday or a command
+    const navConfidenceMin = isMobileVoiceDevice() ? 0.15 : 0.4;
     if (isBusyOrNav) {
       if (!hasFriday && !hasExplicitCmd) return true;
-      if (confidence > 0 && confidence < 0.45 && !hasFriday) return true;
+      if (confidence > 0 && confidence < navConfidenceMin && !hasFriday) return true;
     }
 
     const minConfidence = isMobileVoiceDevice() ? 0.15 : 0.35;
@@ -815,7 +817,7 @@ export class CampusResQVoiceAssistant {
 
       if (!result?.isFinal) {
         const hasWakeOrStop =
-          /\b(friday|stop|pause|wait|quiet|hold on|cancel\s+route|cancel\s+navigation|remove\s+navigation|stop\s+listening)\b/i.test(
+          /\b(friday|stop|pause|wait|quiet|hold on|proceed|resume|remove|clear|cancel\s+route|cancel\s+navigation|remove\s+navigation|start\s+(?:the\s+)?(?:navigation|route|walk)|stop\s+listening)\b/i.test(
             transcript
           );
 
@@ -870,6 +872,9 @@ export class CampusResQVoiceAssistant {
     rec.onerror = (event: any) => {
       this.isListening = false;
       const err = event?.error;
+      const abortedByApp = this.intentionalMicAbort;
+      this.intentionalMicAbort = false;
+
       if (err === "not-allowed" || err === "service-not-allowed") {
         this.wantsContinuousListen = false;
         this.setMood("alert", "Microphone blocked. Allow mic or type below.");
@@ -877,18 +882,25 @@ export class CampusResQVoiceAssistant {
           "AI",
           "Microphone permission was denied. Please allow microphone access in your browser address bar, or type your command below."
         );
+      } else if (err === "aborted") {
+        // Expected on mobile when speakReply aborts capture before TTS; never treat as fatal error
+        if (this.wantsContinuousListen && !abortedByApp && !this.isSpeaking) {
+          this.scheduleResumeListening(80);
+        }
       } else if (err === "no-speech" && this.wantsContinuousListen) {
         this.consecutiveNoSpeech++;
-        // On mobile phones, avoid endless mic restart beeps when idle after 2 silence timeouts
-        if (isMobileVoiceDevice() && this.consecutiveNoSpeech >= 2) {
+        const vState = this.host.getVenueSnapshot?.().state;
+        const navActiveOrPaused = Boolean(vState?.isNavigating || vState?.isPaused);
+        // Only auto-sleep after prolonged idle silence (~35s), and never during active/paused navigation
+        if (isMobileVoiceDevice() && !navActiveOrPaused && this.consecutiveNoSpeech >= 12) {
           this.wantsContinuousListen = false;
           this.setMood("idle", "Tap 🎙️ to speak");
           return;
         }
-        this.scheduleResumeListening(isMobileVoiceDevice() ? 250 : 150);
+        this.scheduleResumeListening(isMobileVoiceDevice() ? 70 : 60);
       } else if (this.wantsContinuousListen) {
         this.consecutiveMicErrors++;
-        if (this.consecutiveMicErrors >= 4) {
+        if (this.consecutiveMicErrors >= 5) {
           this.wantsContinuousListen = false;
           const hint =
             err === "network"
@@ -899,7 +911,7 @@ export class CampusResQVoiceAssistant {
           this.setMood("alert", `Mic error (${err || "error"}) — check mic or type below`);
           this.appendMessage("AI", hint);
         } else {
-          this.scheduleResumeListening(450);
+          this.scheduleResumeListening(250);
         }
       } else {
         this.setMood(
@@ -911,8 +923,12 @@ export class CampusResQVoiceAssistant {
 
     rec.onend = () => {
       this.isListening = false;
+      const abortedByApp = this.intentionalMicAbort;
+      this.intentionalMicAbort = false;
       if (this.wantsContinuousListen) {
-        this.scheduleResumeListening(180);
+        if (!abortedByApp && !this.isSpeaking) {
+          this.scheduleResumeListening(60);
+        }
       } else if (!this.isSpeaking && !this.isProcessingCommand) {
         this.setMood(
           "idle",
@@ -981,27 +997,27 @@ export class CampusResQVoiceAssistant {
       clearTimeout(this.resumeRetryTimer);
       this.resumeRetryTimer = null;
     }
-    // On mobile phones, SpeechRecognition & SpeechSynthesis share hardware audio; never capture while speaking
+    // On mobile phones, SpeechRecognition & SpeechSynthesis share hardware audio; only pause capture while Friday is speaking
+    // (don't block during background turn-by-turn TTS so user can say "stop"/"remove" mid-walk; isNavSpeechEcho filters echoes).
     const blockForSpeaking = isMobileVoiceDevice()
-      ? this.isSpeaking ||
-        (typeof window !== "undefined" && "speechSynthesis" in window && window.speechSynthesis.speaking) ||
-        Boolean(this.host.isSystemVoiceBusy?.())
+      ? this.isSpeaking
       : !this.isSpeaking &&
         typeof window !== "undefined" &&
         (("speechSynthesis" in window && window.speechSynthesis.speaking) ||
           Boolean(this.host.isSystemVoiceBusy?.()));
 
-    // Wait while processing a Gemini reply OR while TTS shouldn't be overlapped
-    if (this.isProcessingCommand || blockForSpeaking) {
-      this.scheduleResumeListening(200);
+    // Keep mic alive while Gemini is thinking so follow-up commands aren't dropped; only wait for TTS output
+    if (blockForSpeaking) {
+      this.scheduleResumeListening(isMobileVoiceDevice() ? 90 : 80);
       return;
     }
+    this.intentionalMicAbort = false;
     try {
       this.recognition.start();
     } catch {
       // Browser may still be tearing down previous recognition session; retry cleanly
       if (this.wantsContinuousListen && !this.isListening) {
-        this.scheduleResumeListening(300);
+        this.scheduleResumeListening(140);
       }
     }
   }
@@ -1026,6 +1042,7 @@ export class CampusResQVoiceAssistant {
       let stoppedMobileMic = false;
       if (isMobile) {
         if (this.isListening && this.recognition) {
+          this.intentionalMicAbort = true;
           try {
             this.recognition.abort?.() || this.recognition.stop?.();
             stoppedMobileMic = true;
@@ -1103,7 +1120,7 @@ export class CampusResQVoiceAssistant {
                   this.setMood("listening", "Listening...");
                 } else {
                   this.setMood("idle", "Starting mic...");
-                  this.scheduleResumeListening(isMobile ? 380 : 120);
+                  this.scheduleResumeListening(isMobile ? 100 : 60);
                 }
               } else {
                 this.setMood("idle", "Ready for next command");
@@ -1128,11 +1145,11 @@ export class CampusResQVoiceAssistant {
           }
         };
 
-        // On mobile, allow Android/iOS AudioManager 220ms to release microphone capture before starting TTS playback
+        // On mobile, allow Android/iOS AudioManager brief handoff from mic capture before starting TTS playback
         const startDelayMs = isMobile
-          ? Math.max(stoppedMobileMic ? 220 : 160, hadActiveSpeech ? 120 : 0)
+          ? Math.max(stoppedMobileMic ? 110 : 40, hadActiveSpeech ? 90 : 0)
           : hadActiveSpeech
-          ? 60
+          ? 50
           : 0;
         if (startDelayMs > 0) {
           setTimeout(() => startSpeak(true), startDelayMs);
@@ -1157,7 +1174,20 @@ export class CampusResQVoiceAssistant {
     const stripped = stripFridayWake(normFull);
     if (!stripped) return null;
 
-    if (CampusResQVoiceAssistant.FULL_REMOVE_NAV_RE.test(normFull) || CampusResQVoiceAssistant.FULL_REMOVE_NAV_RE.test(stripped)) {
+    const hasNavOrRoute = Boolean(
+      venue.state.isNavigating || venue.state.isPaused || venue.state.hasPreparedRoute
+    );
+    const isShortRemove =
+      hasNavOrRoute &&
+      /^(?:please\s+)?(?:remove|clear|cancel|delete|reset)(?:\s+(?:it|this|that|nav|navigation|route))?(?:\s+please)?$/.test(
+        stripped
+      );
+
+    if (
+      isShortRemove ||
+      CampusResQVoiceAssistant.FULL_REMOVE_NAV_RE.test(normFull) ||
+      CampusResQVoiceAssistant.FULL_REMOVE_NAV_RE.test(stripped)
+    ) {
       return {
         action: "stop_navigation",
         reply: "Navigation removed.",
@@ -1167,7 +1197,13 @@ export class CampusResQVoiceAssistant {
 
     if (
       (venue.state.isPaused || venue.state.hasPreparedRoute) &&
-      /\b(proceed|resume|continue|go again|keep going|restart|go ahead|start walk|begin walk)\b/.test(stripped)
+      !/\b(?:from|to|nearest|exit|focus|sos)\b/.test(stripped) &&
+      (/\b(proceed|resume|continue|go again|keep going|restart|go ahead|start walk|begin walk)\b/.test(
+        stripped
+      ) ||
+        /\b(?:start|resume|continue|begin)\s+(?:the\s+|my\s+)?(?:navigation|nav|route|walk)\b/.test(
+          stripped
+        ))
     ) {
       return {
         action: "resume_navigation",
@@ -1826,9 +1862,13 @@ export class CampusResQVoiceAssistant {
 
     // 0. Mid-navigation Resume / Proceed / Continue (also starts a prepared/filled route!)
     if (
-      ((venue.state.isPaused || venue.state.hasPreparedRoute) &&
-        /\b(proceed|resume|continue|go again|keep going|restart|go ahead|start walk|begin walk)\b/.test(norm)) ||
-      /\b(resume navigation|proceed navigation|continue navigation|resume walk|proceed again)\b/.test(norm)
+      !/\b(?:from|to|nearest|exit|focus|sos)\b/.test(norm) &&
+      (((venue.state.isPaused || venue.state.hasPreparedRoute) &&
+        (/\b(proceed|resume|continue|go again|keep going|restart|go ahead|start walk|begin walk)\b/.test(norm) ||
+          /\b(?:start|resume|continue|begin)\s+(?:the\s+|my\s+)?(?:navigation|nav|route|walk)\b/.test(norm))) ||
+        /\b(resume navigation|proceed navigation|continue navigation|resume walk|proceed again)\b/.test(
+          norm
+        ))
     ) {
       return {
         action: "resume_navigation",
