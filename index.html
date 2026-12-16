@@ -64,10 +64,17 @@
         position: fixed;
         inset: 0;
         overflow: hidden;
+        touch-action: none !important;
       }
-      #map-container > div {
+      #map-container > div,
+      #map-container canvas,
+      .mappedin-map,
+      .mappedin-map canvas,
+      .maplibregl-canvas-container,
+      .maplibregl-canvas {
         height: 100%;
         width: 100%;
+        touch-action: none !important;
       }
 
       /* ---------- Top bar (app title, minimal) ---------- */

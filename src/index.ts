@@ -1939,8 +1939,11 @@ async function init(mapDataOptions: TGetMapDataOptions) {
   const mapEl = document.createElement("div");
   (container as any)?.replaceChildren(mapEl);
   mapView = await show3dMap(mapEl, mapData);
+  try {
+    (mapView.Camera as any)?.interactions?.enable?.();
+  } catch {}
   const dynamicFocus = new DynamicFocus(mapView, {
-    autoFocus: false,
+    autoFocus: true,
     setFloorOnFocus: true,
     indoorZoomThreshold: 18,
     outdoorZoomThreshold: 17,
@@ -1948,6 +1951,19 @@ async function init(mapDataOptions: TGetMapDataOptions) {
 
   mapView.auto();
   await loadGlobalModels();
+
+  // Release programmatic follow lock whenever user drags/touches the map canvas on mobile
+  mapEl.addEventListener(
+    "touchmove",
+    () => {
+      isProgrammaticCameraMove = false;
+      if (followingBlueDot) {
+        followingBlueDot = false;
+        updateRecenterButtonState();
+      }
+    },
+    { passive: true }
+  );
 
   mapData
     .getByType("space")
@@ -1976,7 +1992,10 @@ async function init(mapDataOptions: TGetMapDataOptions) {
 
   mapData.getByType("floor-stack").forEach((fs) => {
     if (!fs.facade?.center) return;
-    mapView.Markers.add(fs.facade.center, `<div>${fs.name}</div>`);
+    mapView.Markers.add(
+      fs.facade.center,
+      `<button type="button" class="crq-building-enter-btn" data-crq-building-id="${fs.id}" style="pointer-events:auto; cursor:pointer; background:rgba(15,23,42,0.82); color:#fff; border:1px solid rgba(255,255,255,0.38); border-radius:999px; padding:3px 9px; font-size:11px; font-weight:700; box-shadow:0 2px 8px rgba(0,0,0,0.28); white-space:nowrap;">${fs.name}</button>`
+    );
   });
 
   if (mapView.BlueDot && typeof mapView.BlueDot.enable === "function") {
@@ -4810,6 +4829,30 @@ async function init(mapDataOptions: TGetMapDataOptions) {
           !fakePositionUpdater.isRunning(),
       },
     }),
+    focusOverview: async () => {
+      lastFocusedSpaceId = null;
+      deleteSpaceMarker();
+      try {
+        await (mapView as any).StackedMaps?.collapse?.();
+      } catch {}
+      try {
+        if (typeof (dynamicFocus as any).setOutdoor === "function") {
+          (dynamicFocus as any).setOutdoor();
+        }
+      } catch {}
+      const floors = mapData.getByType("floor");
+      const overviewFloor =
+        floors.find((f) => /overview/i.test(f.name || "")) ||
+        floors.slice().sort((a, b) => a.elevation - b.elevation)[0];
+      if (overviewFloor) {
+        try {
+          await mapView.setFloor(overviewFloor.id);
+          setSelectedFloor(overviewFloor.id);
+        } catch {}
+      }
+      const allSpaces = mapData.getByType("space");
+      await zoomCameraToSpaces(allSpaces, { pitch: 35, minZoomLevel: 15.5 });
+    },
     focusBuilding: async (buildingId: string) => {
       try {
         await (mapView as any).StackedMaps?.collapse?.();
@@ -5232,6 +5275,60 @@ async function init(mapDataOptions: TGetMapDataOptions) {
     });
   }
 
+  const enterBuildingInside = async (buildingId: string) => {
+    const matchedBuilding = CONFIGURED_BUILDINGS.find(
+      (b) => hazardStore.normalizeBuildingId(b.id) === hazardStore.normalizeBuildingId(buildingId)
+    );
+    const indoorFloorId = matchedBuilding?.floorId || matchedBuilding?.floors?.[0]?.id;
+    if (!matchedBuilding || !indoorFloorId) return false;
+    const fsTarget = mapData.getByType("floor-stack").find(
+      (fs: any) =>
+        hazardStore.normalizeBuildingId(fs.id) ===
+        hazardStore.normalizeBuildingId(matchedBuilding.id)
+    );
+    const floorObj = mapData.getById("floor", indoorFloorId);
+    try {
+      await (mapView as any).StackedMaps?.collapse?.();
+    } catch {}
+    switchStartBuilding(matchedBuilding.id, true);
+    switchStartFloor(indoorFloorId);
+    try {
+      if (typeof (mapView as any).setFloorStack === "function") {
+        await (mapView as any).setFloorStack(fsTarget || matchedBuilding.id);
+      }
+      if (fsTarget && floorObj && typeof (dynamicFocus as any).setCurrentFloorForStack === "function") {
+        (dynamicFocus as any).setCurrentFloorForStack(fsTarget, floorObj);
+      }
+      if (typeof (dynamicFocus as any).setIndoor === "function") {
+        (dynamicFocus as any).setIndoor();
+      }
+      await mapView.setFloor(indoorFloorId);
+      setSelectedFloor(indoorFloorId);
+    } catch {}
+    const indoorSpaces = mapData.getByType("space").filter((s) => {
+      const flId = typeof (s as any).floor === "string" ? (s as any).floor : (s as any).floor?.id;
+      return flId === indoorFloorId;
+    });
+    if (indoorSpaces.length > 0 && typeof mapView.Camera.focusOn === "function") {
+      await zoomCameraToSpaces(indoorSpaces, { pitch: 40, minZoomLevel: 18.8 });
+    }
+    return true;
+  };
+
+  if (!(window as any).__crqBuildingMarkerDelegated) {
+    (window as any).__crqBuildingMarkerDelegated = true;
+    document.addEventListener("click", (ev) => {
+      const btn = (ev.target as HTMLElement | null)?.closest?.(".crq-building-enter-btn") as HTMLElement | null;
+      if (!btn) return;
+      if ((emergencyPanel as any)?.isDrawingActive?.() || mapPickMode) return;
+      const bId = btn.getAttribute("data-crq-building-id");
+      if (bId) {
+        ev.stopPropagation();
+        void enterBuildingInside(bId);
+      }
+    });
+  }
+
   const handleMainMapClick = async (event: any) => {
     // 1. If SOS drawing mode is active, do not interfere with drawing
     if ((emergencyPanel as any)?.isDrawingActive?.()) {
@@ -5319,11 +5416,73 @@ async function init(mapDataOptions: TGetMapDataOptions) {
     deleteSpaceMarker();
     console.log(
       "Clicked here:",
-      event.coordinate.latitude,
-      event.coordinate.longitude
+      event.coordinate?.latitude,
+      event.coordinate?.longitude
     );
 
-    if (event.spaces[0]) {
+    // 3. Clicking any building roof/facade or outside a room enters that building's inside floorplan!
+    if (!event.spaces?.[0]) {
+      let clickedBuildingId: string | undefined;
+      const clickedFacade = event.facades?.[0];
+      if (clickedFacade) {
+        const fsByFacade = mapData.getByType("floor-stack").find(
+          (fs: any) =>
+            fs.facade?.id === clickedFacade.id ||
+            fs.id === clickedFacade.floorStack?.id ||
+            fs.id === clickedFacade.parent?.id
+        );
+        if (fsByFacade?.id) {
+          clickedBuildingId = CONFIGURED_BUILDINGS.find(
+            (b) => hazardStore.normalizeBuildingId(b.id) === hazardStore.normalizeBuildingId(fsByFacade.id)
+          )?.id;
+        }
+      }
+      const evStackId = event.floorStacks?.[0]?.id;
+      if (!clickedBuildingId && evStackId) {
+        clickedBuildingId = CONFIGURED_BUILDINGS.find(
+          (b) => hazardStore.normalizeBuildingId(b.id) === hazardStore.normalizeBuildingId(evStackId)
+        )?.id;
+      }
+      if (!clickedBuildingId && event.floors?.[0]?.id) {
+        clickedBuildingId = getBuildingInfo(event.floors[0].id, floorToBuilding)?.buildingId;
+      }
+      if (!clickedBuildingId && event.coordinate) {
+        const { latitude, longitude } = event.coordinate;
+        let bestDist = Infinity;
+        for (const fs of mapData.getByType("floor-stack")) {
+          const c = (fs as any).facade?.center || (fs as any).center;
+          if (c && typeof c.latitude === "number" && typeof c.longitude === "number") {
+            const d = haversineDistance(latitude, longitude, c.latitude, c.longitude);
+            if (d < bestDist) {
+              bestDist = d;
+              clickedBuildingId = fs.id;
+            }
+          }
+        }
+        if (bestDist > 85) {
+          // Also check nearest space coordinate across buildings within 65m
+          bestDist = Infinity;
+          clickedBuildingId = undefined;
+          for (const sp of mapData.getByType("space")) {
+            if (sp.center) {
+              const d = haversineDistance(latitude, longitude, sp.center.latitude, sp.center.longitude);
+              if (d < bestDist && d <= 65) {
+                bestDist = d;
+                const spFl = typeof (sp as any).floor === "string" ? (sp as any).floor : (sp as any).floor?.id;
+                clickedBuildingId = getBuildingInfo(spFl, floorToBuilding)?.buildingId;
+              }
+            }
+          }
+        }
+      }
+
+      if (clickedBuildingId) {
+        const entered = await enterBuildingInside(clickedBuildingId);
+        if (entered) return;
+      }
+    }
+
+    if (event.spaces?.[0]) {
       setSpaceMarker = mapView.Markers.add(
         event.spaces[0],
         `<div style="background: white; padding: 0.3rem;">

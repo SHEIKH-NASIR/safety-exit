@@ -39,6 +39,7 @@ export interface AiVenueSnapshot {
 
 export interface AiCommandHost {
   getVenueSnapshot: () => AiVenueSnapshot;
+  focusOverview?: () => Promise<void> | void;
   focusBuilding: (buildingId: string) => Promise<void> | void;
   focusSpace: (spaceId: string) => Promise<void> | void;
   setFloorView: (buildingId: string | undefined, floorOrAll: string) => Promise<void> | void;
@@ -74,6 +75,7 @@ export interface AiCommandHost {
 
 type AiActionType =
   | "chat"
+  | "focus_overview"
   | "focus_building"
   | "focus_space"
   | "set_floor"
@@ -818,7 +820,7 @@ export class CampusResQVoiceAssistant {
       CampusResQVoiceAssistant.FULL_REMOVE_NAV_RE.test(norm) ||
       CampusResQVoiceAssistant.SLEEP_LISTEN_RE.test(norm) ||
       CampusResQVoiceAssistant.WAKE_LISTEN_RE.test(norm) ||
-      /\b(stop|pause|wait|hold on|proceed|resume|continue|remove|clear|cancel|delete|start\s+(?:the\s+)?(?:navigation|nav|route|walk)|sos|stuck|trapped|nearest|exit|focus|zoom|show|open|floor|level|building|room|start from|go to|go back|navigate|navigation|route|directions|take me|change|where|what|how|which|who|when|tell me|can you|i\s+am\s+(?:in|at)|set\s+start|hello|hi|hey|lab|kitchen|office|classroom|bedroom|bed\s*room|porch|posh|washroom|canteen|lobby|meeting|stairs|lift|elevator|waterloo|school)\b/.test(
+      /\b(stop|pause|wait|hold on|proceed|resume|continue|remove|clear|cancel|delete|start\s+(?:the\s+)?(?:navigation|nav|route|walk)|sos|stuck|trapped|nearest|exit|focus|zoom|show|open|floor|level|building|room|whole\s+map|entire\s+map|full\s+map|overview|all\s+buildings|start from|go to|go back|navigate|navigation|route|directions|take me|change|where|what|how|which|who|when|tell me|can you|i\s+am\s+(?:in|at)|set\s+start|hello|hi|hey|lab|kitchen|office|classroom|bedroom|bed\s*room|porch|posh|washroom|canteen|lobby|meeting|stairs|lift|elevator|waterloo|school)\b/.test(
         norm
       );
 
@@ -2244,7 +2246,20 @@ export class CampusResQVoiceAssistant {
       }
     }
 
-    // 6. Focus Room/Space, Building, and/or Floor intent
+    // 6. Focus Whole Map / Overview (must run before single-building/room matching)
+    if (
+      /\b(?:(?:whole|entire|full|complete|all)\s+(?:the\s+)?(?:campus\s+|venue\s+)?(?:map|campus|venue|area|buildings)|all\s+(?:the\s+)?buildings|(?:map|campus|venue)\s+overview|overview(?:\s+map)?|zoom\s+out(?:\s+(?:to\s+)?(?:the\s+)?(?:whole|full|overview|all|map))?|reset\s+(?:camera|zoom|view)|show\s+(?:all|every)\s+building(?:s)?)\b/.test(
+        norm
+      )
+    ) {
+      return {
+        action: "focus_overview",
+        reply: "Showing all buildings on the whole map.",
+        _matchedLocal: true,
+      };
+    }
+
+    // 6b. Focus Room/Space, Building, and/or Floor intent
     const mentionedBuilding = this.resolveBuilding(venue, null, norm);
     const activeBuilding =
       mentionedBuilding ||
@@ -2417,6 +2432,17 @@ export class CampusResQVoiceAssistant {
       }
       await this.host.focusSpace(sp.id);
       return `Focused on ${sp.name}.`;
+    }
+
+    if (cmd.action === "focus_overview") {
+      if (typeof this.host.focusOverview === "function") {
+        await this.host.focusOverview();
+      } else {
+        await this.host.setFloorView(undefined, "all");
+      }
+      this.pendingBuildingId = null;
+      this.pendingQuestion = null;
+      return "Showing all buildings on the whole map.";
     }
 
     if (cmd.action === "focus_building") {
