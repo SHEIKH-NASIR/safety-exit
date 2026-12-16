@@ -4,6 +4,7 @@ import { exitRegistry } from "./exitRegistry";
 import { hazardStore, CONFIGURED_BUILDINGS, createCirclePolygon, createCorridorPolygonFromPoints, createPolygonFromPoints } from "./hazardStore";
 import { safeRouteService } from "./safeRouteService";
 import { incidentService } from "./incidentService";
+import { buildOfflineSmsSosHref } from "../offline/offlineManager";
 import {
   BuildingChoice,
   BuildingEntranceExit,
@@ -2227,7 +2228,9 @@ export class EmergencyPanel {
               <div style="margin-top:6px; display:flex; gap:6px;">
                 <input id="sosRescueUrlInput" type="text" readonly style="flex:1; font-size:11px; padding:4px 6px; border:1px solid #cbd5e1; border-radius:4px; background:#fff; color:#475569;" />
                 <button id="btnCopyRescueUrl" style="background:#f1f5f9; border:1px solid #cbd5e1; border-radius:4px; padding:4px 8px; font-size:11px; font-weight:700; color:#334155; cursor:pointer;">Copy</button>
+                <a id="btnSmsRescueShare" href="sms:" style="background:#0f172a; color:#fff; border:none; border-radius:4px; padding:4px 8px; font-size:11px; font-weight:700; text-decoration:none; display:inline-flex; align-items:center; gap:3px; white-space:nowrap;">📩 SMS</a>
               </div>
+              <div id="sosEmailDeliveryStatus" style="display:none; margin-top:8px; padding:7px 9px; border-radius:6px; font-size:11px; line-height:1.4;"></div>
             </div>
 
             <!-- Dispatch Services Status Card -->
@@ -2263,9 +2266,9 @@ export class EmergencyPanel {
               </div>
               <span style="font-size:11px; color:#64748b;">Lifecycle: New → Acknowledged → Responding → Resolved</span>
             </div>
-            <table style="width:100%; border-collapse:collapse; font-size:12px; text-align:left;">
+            <table style="width:100%; border-collapse:collapse; font-size:12px; text-align:left; color:#0f172a;">
               <thead>
-                <tr style="background:#f1f5f9; border-bottom:2px solid #cbd5e1;">
+                <tr style="background:#f1f5f9; border-bottom:2px solid #cbd5e1; color:#1e293b;">
                   <th style="padding:8px 10px;">ID</th>
                   <th style="padding:8px 10px;">Type</th>
                   <th style="padding:8px 10px;">Reported Location</th>
@@ -2527,8 +2530,30 @@ export class EmergencyPanel {
       }
     }
 
+    const activeSosForSms = incidentService.getAll().find((i) => i.incidentType === "sos" && i.status !== "Resolved");
+    const smsHref = buildOfflineSmsSosHref({
+      incidentId: activeSosForSms?.id || "INC-SOS",
+      locationName: spaceName,
+      buildingName: building.name,
+      floorName: victimFloorName,
+      coordinates: (spaceObj as any)?.center,
+    });
+    const smsShareBtn = this.incidentModalEl.querySelector("#btnSmsRescueShare") as HTMLAnchorElement | null;
+    if (smsShareBtn) {
+      smsShareBtn.href = smsHref;
+    }
+
     if (this.lastEmailDeliveryStatus) {
-      this.updateEmailDeliveryStatus(this.lastEmailDeliveryStatus);
+      this.updateEmailDeliveryStatus(
+        this.lastEmailDeliveryStatus.smsHref
+          ? this.lastEmailDeliveryStatus
+          : { ...this.lastEmailDeliveryStatus, smsHref }
+      );
+    } else if (typeof navigator !== "undefined" && navigator.onLine === false) {
+      this.updateEmailDeliveryStatus({
+        status: "queued_offline",
+        smsHref,
+      });
     }
   }
 
