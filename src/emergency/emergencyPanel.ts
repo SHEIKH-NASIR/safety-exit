@@ -262,10 +262,10 @@ export class EmergencyPanel {
       }
       @media (max-width: 899.98px) {
         #emergencyModeToggle {
-          top: 10px !important;
-          right: 124px !important;
-          font-size: 12px !important;
-          padding: 8px 11px !important;
+          top: calc(10px + env(safe-area-inset-top, 0px)) !important;
+          right: 94px !important;
+          font-size: 11px !important;
+          padding: 6px 8px !important;
         }
         #emergencyPanelReopenBtn {
           top: 54px !important;

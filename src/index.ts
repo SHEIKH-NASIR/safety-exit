@@ -2942,7 +2942,7 @@ async function init(mapDataOptions: TGetMapDataOptions) {
       toggleBtn.style.justifyContent = "center";
       toggleBtn.style.cursor = "pointer";
       toggleBtn.style.boxShadow = "0 2px 10px rgba(0,0,0,0.35)";
-      toggleBtn.style.zIndex = "9997";
+      toggleBtn.style.zIndex = "34";
       document.body.appendChild(toggleBtn);
       toggleBtn.addEventListener("click", (e) => {
         e.stopPropagation();
@@ -3337,7 +3337,7 @@ async function init(mapDataOptions: TGetMapDataOptions) {
     sosButton.style.justifyContent = "center";
     sosButton.style.cursor = "pointer";
     sosButton.style.boxShadow = "0 2px 10px rgba(217,48,37,0.45)";
-    sosButton.style.zIndex = "9997";
+    sosButton.style.zIndex = "34";
     document.body.appendChild(sosButton);
 
     sosButton.addEventListener("click", () => {
@@ -5371,7 +5371,7 @@ async function init(mapDataOptions: TGetMapDataOptions) {
     recenterButton.textContent = "🎯";
     recenterButton.title = "Recenter on blue dot";
     recenterButton.style.position = "fixed";
-    recenterButton.style.bottom = "24px";
+    recenterButton.style.bottom = "22px";
     recenterButton.style.right = "16px";
     recenterButton.style.width = "44px";
     recenterButton.style.height = "44px";
@@ -5385,7 +5385,7 @@ async function init(mapDataOptions: TGetMapDataOptions) {
     recenterButton.style.justifyContent = "center";
     recenterButton.style.cursor = "pointer";
     recenterButton.style.boxShadow = "0 2px 8px rgba(0,0,0,0.35)";
-    recenterButton.style.zIndex = "9997";
+    recenterButton.style.zIndex = "34";
     document.body.appendChild(recenterButton);
   }
 

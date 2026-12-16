@@ -413,7 +413,7 @@ export class CampusResQVoiceAssistant {
           overflow: hidden;
           display: none;
           flex-direction: column;
-          z-index: 37;
+          z-index: 10002;
         }
         .crq-ai-panel.open {
           display: flex;
@@ -423,17 +423,27 @@ export class CampusResQVoiceAssistant {
           color: #f8fafc;
           border-color: #334155;
         }
+        body.dark-mode #crqAiInput {
+          background: #0f172a;
+          color: #f8fafc;
+          border-color: #334155 !important;
+        }
+        body.dark-mode .crq-ai-chip {
+          background: #1e293b !important;
+          color: #e2e8f0 !important;
+          border-color: #475569 !important;
+        }
         @media (max-width: 899.98px) {
           #campusresqAiRoot {
             bottom: 184px;
-            right: 12px;
+            right: 10px;
           }
           .crq-ai-panel {
             left: 10px;
             right: 10px;
-            bottom: 72px;
+            bottom: 14px;
             width: auto;
-            max-height: min(56dvh, 380px);
+            max-height: min(55dvh, 380px);
           }
           #crqAiInput {
             font-size: 16px !important;
@@ -461,37 +471,37 @@ export class CampusResQVoiceAssistant {
       </div>
 
       <div id="crqAiPanel" class="crq-ai-panel" aria-live="polite">
-        <div style="display:flex; align-items:center; justify-content:space-between; padding:10px 12px; background:linear-gradient(135deg,#0f172a,#1e3a8a); color:#fff;">
+        <div style="display:flex; align-items:center; justify-content:space-between; padding:10px 12px; background:linear-gradient(135deg,#0f172a,#1e3a8a); color:#fff; flex-shrink:0;">
           <div style="display:flex; align-items:center; gap:10px;">
-            <div id="crqAiAvatarHero" style="width:42px; height:42px; border-radius:50%; background:linear-gradient(135deg,#38bdf8,#2563eb); display:flex; align-items:center; justify-content:center; box-shadow:0 2px 10px rgba(56,189,248,0.45);">
-              ${this.renderFaceSvg(34)}
+            <div id="crqAiAvatarHero" style="width:40px; height:40px; border-radius:50%; background:linear-gradient(135deg,#38bdf8,#2563eb); display:flex; align-items:center; justify-content:center; box-shadow:0 2px 10px rgba(56,189,248,0.45);">
+              ${this.renderFaceSvg(32)}
             </div>
             <div>
               <div style="font-size:13px; font-weight:800;">Friday — CampusResQ AI</div>
               <div id="crqAiStatusText" style="font-size:11px; color:#bae6fd;">Tap 🎙️ & say "Hello Friday"</div>
             </div>
           </div>
-          <button id="crqAiCloseBtn" type="button" title="Minimize Friday Panel" style="background:rgba(255,255,255,0.16); color:#fff; border:none; border-radius:50%; width:26px; height:26px; cursor:pointer; font-weight:700;">−</button>
+          <button id="crqAiCloseBtn" type="button" title="Minimize Friday Panel" style="background:rgba(255,255,255,0.16); color:#fff; border:none; border-radius:50%; width:28px; height:28px; cursor:pointer; font-weight:700;">−</button>
         </div>
 
-        <div id="crqAiLog" style="padding:10px 12px; max-height:210px; overflow-y:auto; display:flex; flex-direction:column; gap:8px; font-size:12px; line-height:1.4;">
+        <div id="crqAiLog" style="flex:1; min-height:0; padding:10px 12px; max-height:220px; overflow-y:auto; display:flex; flex-direction:column; gap:8px; font-size:12px; line-height:1.4;">
           <div style="background:rgba(14,165,233,0.12); border:1px solid rgba(14,165,233,0.28); padding:8px 10px; border-radius:10px;">
             <b>Friday:</b> Map loaded! Tap <b>🎙️</b> so I can listen, or type below. Try saying: <i>"Hello Friday"</i>, <i>"Focus on Waterloo"</i>, <i>"Stop"</i> to pause walk, or <i>"Proceed"</i> to resume.
           </div>
         </div>
 
-        <div style="padding:6px 10px; display:flex; gap:6px; overflow-x:auto; border-top:1px solid rgba(148,163,184,0.2);">
-          <button type="button" class="crq-ai-chip" data-cmd="Hello Friday" style="white-space:nowrap; font-size:11px; padding:4px 8px; border-radius:999px; border:1px solid #cbd5e1; background:#f8fafc; color:#0f172a; cursor:pointer;">👋 Hello Friday</button>
-          <button type="button" class="crq-ai-chip" data-cmd="Focus on Waterloo Venue" style="white-space:nowrap; font-size:11px; padding:4px 8px; border-radius:999px; border:1px solid #cbd5e1; background:#f8fafc; color:#0f172a; cursor:pointer;">🏢 Focus Waterloo</button>
-          <button type="button" class="crq-ai-chip" data-cmd="Find nearest safe exit" style="white-space:nowrap; font-size:11px; padding:4px 8px; border-radius:999px; border:1px solid #cbd5e1; background:#f8fafc; color:#0f172a; cursor:pointer;">🏃 Nearest Exit</button>
+        <div style="padding:7px 10px; display:flex; align-items:center; gap:6px; overflow-x:auto; flex-shrink:0; border-top:1px solid rgba(148,163,184,0.2);">
+          <button type="button" class="crq-ai-chip" data-cmd="Hello Friday" style="white-space:nowrap; font-size:11px; padding:5px 9px; border-radius:999px; border:1px solid #cbd5e1; background:#f8fafc; color:#0f172a; cursor:pointer; flex-shrink:0;">👋 Hello Friday</button>
+          <button type="button" class="crq-ai-chip" data-cmd="Focus on Waterloo Venue" style="white-space:nowrap; font-size:11px; padding:5px 9px; border-radius:999px; border:1px solid #cbd5e1; background:#f8fafc; color:#0f172a; cursor:pointer; flex-shrink:0;">🏢 Focus Waterloo</button>
+          <button type="button" class="crq-ai-chip" data-cmd="Find nearest safe exit" style="white-space:nowrap; font-size:11px; padding:5px 9px; border-radius:999px; border:1px solid #cbd5e1; background:#f8fafc; color:#0f172a; cursor:pointer; flex-shrink:0;">🏃 Nearest Exit</button>
         </div>
 
-        <div style="padding:8px 10px; display:flex; gap:6px; align-items:center; border-top:1px solid rgba(148,163,184,0.2);">
-          <input id="crqAiInput" type="text" placeholder="Type or speak a command..." style="flex:1; padding:7px 10px; font-size:12px; border:1px solid #cbd5e1; border-radius:8px; outline:none;" />
-          <button id="crqAiSendBtn" type="button" style="background:#2563eb; color:#fff; border:none; border-radius:8px; padding:7px 10px; font-size:12px; font-weight:700; cursor:pointer;">Send</button>
+        <div style="padding:8px 10px; display:flex; gap:6px; align-items:center; flex-shrink:0; border-top:1px solid rgba(148,163,184,0.2);">
+          <input id="crqAiInput" type="text" placeholder="Type or speak a command..." style="flex:1; min-width:0; padding:8px 10px; font-size:13px; border:1px solid #cbd5e1; border-radius:8px; outline:none;" />
+          <button id="crqAiSendBtn" type="button" style="background:#2563eb; color:#fff; border:none; border-radius:8px; padding:8px 12px; font-size:12px; font-weight:700; cursor:pointer; flex-shrink:0;">Send</button>
         </div>
 
-        <div style="padding:5px 12px 8px; display:flex; justify-content:space-between; align-items:center; font-size:11px; color:#64748b;">
+        <div style="padding:5px 12px 9px; display:flex; justify-content:space-between; align-items:center; font-size:11px; color:#64748b; flex-shrink:0;">
           <label style="display:flex; align-items:center; gap:5px; cursor:pointer;">
             <input id="crqAiAutoListen" type="checkbox" checked />
             <span>Keep listening after reply</span>
@@ -2453,6 +2463,9 @@ export class CampusResQVoiceAssistant {
       this.pendingDestSpaceId = null;
       if (shouldStartWalk) {
         this.pendingPostSpeechAction = () => {
+          if (typeof window !== "undefined" && window.innerWidth < 900) {
+            this.setExpanded(false);
+          }
           if (typeof this.host.startPreparedWalk === "function") {
             this.host.startPreparedWalk();
           } else {
@@ -2509,6 +2522,9 @@ export class CampusResQVoiceAssistant {
       }
 
       this.pendingPostSpeechAction = () => {
+        if (typeof window !== "undefined" && window.innerWidth < 900) {
+          this.setExpanded(false);
+        }
         if (typeof this.host.startPreparedWalk === "function") {
           this.host.startPreparedWalk();
         }
@@ -2540,6 +2556,9 @@ export class CampusResQVoiceAssistant {
         return "No paused navigation to resume.";
       }
       this.pendingPostSpeechAction = () => {
+        if (typeof window !== "undefined" && window.innerWidth < 900) {
+          this.setExpanded(false);
+        }
         this.host.resumeNavigation();
       };
       return cmd.reply || "Resuming navigation.";

@@ -101,7 +101,8 @@
         right: 12px;
         z-index: 20;
         background: var(--surface);
-        border: none;
+        color: var(--text);
+        border: 1px solid var(--border);
         border-radius: 999px;
         padding: 9px 14px;
         font-size: 13px;
@@ -370,7 +371,7 @@
         position: fixed;
         bottom: 76px;
         right: 68px;
-        z-index: 9998;
+        z-index: 38;
         display: none;
         align-items: center;
         gap: 6px;
@@ -394,21 +395,44 @@
       ========================================================= */
       @media (max-width: 899.98px) {
         .topbar {
-          padding: 8px 14px;
-          font-size: 13px;
+          top: calc(10px + var(--safe-top));
+          left: 6px;
+          padding: 6px 9px;
+          font-size: 11px;
+          gap: 6px;
         }
 
         #sidebarToggleBtn {
-          left: 146px;
+          left: 112px;
           right: auto;
           top: calc(10px + var(--safe-top));
           font-size: 11px;
-          padding: 8px 10px;
+          padding: 6px 9px;
+        }
+        #floorSelector {
+          top: calc(10px + var(--safe-top));
+          right: 6px;
+          padding: 6px 8px;
+          font-size: 11px;
+          min-width: 72px;
+          max-width: 84px;
         }
         #nav-instruction-banner {
-          top: 56px !important;
-          max-width: min(92vw, 440px) !important;
+          top: 52px !important;
+          max-width: min(94vw, 440px) !important;
+          padding: 8px 12px !important;
         }
+      }
+      @media (max-width: 520px) {
+        #sidebarToggleBtn span:last-child {
+          display: none;
+        }
+        #sidebarToggleBtn {
+          left: 112px;
+          padding: 6px 9px;
+        }
+      }
+      @media (max-width: 899.98px) {
 
         #sidebar {
           position: fixed;
@@ -567,7 +591,8 @@
         #nav-toast {
           font-size: 13px;
           padding: 8px 14px;
-          bottom: 102px;
+          bottom: 20px;
+          max-width: min(74vw, 340px);
         }
       }
     </style>
