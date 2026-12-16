@@ -306,6 +306,7 @@ export class CampusResQVoiceAssistant {
   private recognition: any = null;
   private isListening = false;
   private intentionalMicAbort = false;
+  private lastFinalResultIdx = -1;
   private wantsContinuousListen = false;
   private resumeRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private isProcessingCommand = false;
@@ -556,6 +557,8 @@ export class CampusResQVoiceAssistant {
     this.autoListenCheckbox = root.querySelector("#crqAiAutoListen");
 
     this.toggleBtn?.addEventListener("click", () => {
+      this.unlockMobileSpeech();
+      this.warmupBackend();
       this.setExpanded(!this.isExpanded);
     });
 
@@ -677,7 +680,7 @@ export class CampusResQVoiceAssistant {
     const normT = normalizeText(transcript);
     if (!normT || normT.length < 5) return false;
     if (
-      /\b(friday|stop|pause|wait|hold|proceed|resume|continue|cancel|remove|clear|listen|wake|sleep|sos|focus|go to|navigate|exit)\b/.test(
+      /\b(friday|stop|pause|wait|hold|proceed|resume|continue|cancel|remove|clear|listen|wake|sleep|sos|focus|go to|navigate|navigation|route|start|hello|hi|hey|exit|where|what|how|which|floor|level|room|office|lab|kitchen|classroom|bedroom|porch)\b/.test(
         normT
       )
     ) {
@@ -770,7 +773,7 @@ export class CampusResQVoiceAssistant {
       CampusResQVoiceAssistant.FULL_REMOVE_NAV_RE.test(norm) ||
       CampusResQVoiceAssistant.SLEEP_LISTEN_RE.test(norm) ||
       CampusResQVoiceAssistant.WAKE_LISTEN_RE.test(norm) ||
-      /\b(stop|pause|wait|hold on|proceed|resume|continue|remove|clear|cancel|delete|start\s+(?:the\s+)?(?:navigation|nav|route|walk)|sos|stuck|trapped|nearest exit|safe exit|focus|floor|level|start from|go to|navigate|take me|i\s+am\s+(?:in|at)|set\s+start|hello|hi|hey|lab|kitchen|office|classroom|bedroom|bed\s*room|porch|posh|waterloo|school)\b/.test(
+      /\b(stop|pause|wait|hold on|proceed|resume|continue|remove|clear|cancel|delete|start\s+(?:the\s+)?(?:navigation|nav|route|walk)|sos|stuck|trapped|nearest|exit|focus|zoom|show|open|floor|level|building|room|start from|go to|go back|navigate|navigation|route|directions|take me|change|where|what|how|which|who|when|tell me|can you|i\s+am\s+(?:in|at)|set\s+start|hello|hi|hey|lab|kitchen|office|classroom|bedroom|bed\s*room|porch|posh|washroom|canteen|lobby|meeting|stairs|lift|elevator|waterloo|school)\b/.test(
         norm
       );
 
@@ -816,7 +819,9 @@ export class CampusResQVoiceAssistant {
     const browserLang = typeof navigator !== "undefined" ? navigator.language || "" : "";
     rec.lang = /^en\b/i.test(browserLang) ? browserLang : "en-US";
     rec.interimResults = true;
-    rec.continuous = false;
+    // Keep desktop mic streaming continuously across commands (zero teardown gap between sentences);
+    // keep mobile single-utterance mode to avoid Android Chrome duplicate transcript bugs.
+    rec.continuous = !isMobileVoiceDevice();
     rec.maxAlternatives = 3;
 
     rec.onstart = () => {
@@ -824,6 +829,7 @@ export class CampusResQVoiceAssistant {
         clearTimeout(this.resumeRetryTimer);
         this.resumeRetryTimer = null;
       }
+      this.lastFinalResultIdx = -1;
       this.isListening = true;
       if (this.sleepMode) {
         this.setMood("idle", "💤 Sleeping — say 'Friday, listen' to wake");
@@ -833,7 +839,12 @@ export class CampusResQVoiceAssistant {
     };
 
     rec.onresult = (event: any) => {
-      const result = event?.results?.[event.results.length - 1];
+      const resultsLen = typeof event?.results?.length === "number" ? event.results.length : 0;
+      const resultIdx =
+        typeof event?.resultIndex === "number" && event.resultIndex >= 0
+          ? event.resultIndex
+          : Math.max(0, resultsLen - 1);
+      const result = event?.results?.[resultIdx] || event?.results?.[resultsLen - 1];
       const venue = this.host.getVenueSnapshot();
       const picked = pickBestSpeechAlternative(result, venue);
       const transcript = picked.transcript;
@@ -850,7 +861,7 @@ export class CampusResQVoiceAssistant {
 
       if (!result?.isFinal) {
         const hasWakeOrStop =
-          /\b(friday|stop|pause|wait|quiet|hold on|proceed|resume|remove|clear|cancel\s+route|cancel\s+navigation|remove\s+navigation|start\s+(?:the\s+)?(?:navigation|route|walk)|stop\s+listening)\b/i.test(
+          /\b(friday|stop|pause|wait|quiet|hold on|proceed|resume|remove|clear|cancel|delete|start\s+(?:the\s+)?(?:navigation|nav|route|walk)|focus|go to|navigate|take me|nearest|exit|sos|hello|hi|hey|where|what|which|how|stop\s+listening)\b/i.test(
             transcript
           );
 
@@ -860,25 +871,27 @@ export class CampusResQVoiceAssistant {
           this.statusEl.textContent = `Listening: "${transcript}"`;
         }
 
-        // Only interrupt Friday/navigation when explicitly addressed ("Friday" or explicit control word)
+        // Interrupt Friday immediately when user starts speaking a wake word or instruction
         if (!this.sleepMode && hasWakeOrStop) {
           if (this.isSpeaking) {
             this.interruptSpeech();
           }
+          const normInterim = normalizeText(transcript);
           if (
             venue.state.isNavigating &&
-            !CampusResQVoiceAssistant.FULL_REMOVE_NAV_RE.test(normalizeText(transcript)) &&
-            !CampusResQVoiceAssistant.SLEEP_LISTEN_RE.test(normalizeText(transcript))
+            !/\b(remove|clear|cancel|delete)\b/.test(normInterim) &&
+            !CampusResQVoiceAssistant.FULL_REMOVE_NAV_RE.test(normInterim) &&
+            !CampusResQVoiceAssistant.SLEEP_LISTEN_RE.test(normInterim)
           ) {
             this.host.pauseNavigation();
             this.autoPausedWalkForCommand = true;
           }
-          // Immediate stop/pause only when user says bare "stop"/"pause" (not "Friday, focus...")
+          // Immediate stop/pause on interim when user says "stop" / "stop it" / "pause"
           if (
             venue.state.isNavigating &&
             !/\bfriday\b/i.test(transcript) &&
             Date.now() - this.lastInterimControlAt > 1800 &&
-            /^(?:stop|pause|wait|hold on|freeze)$/i.test(normalizeText(transcript))
+            /^(?:stop|pause|wait|hold on|freeze)(?:\s+(?:it|this|that|now))?$/i.test(normInterim)
           ) {
             this.lastInterimControlAt = Date.now();
             this.autoPausedWalkForCommand = false;
@@ -888,9 +901,14 @@ export class CampusResQVoiceAssistant {
         return;
       }
 
+      if (this.lastFinalResultIdx === resultIdx && resultIdx >= 0) {
+        return;
+      }
+      this.lastFinalResultIdx = resultIdx;
+
       if (
         Date.now() - this.lastInterimControlAt < 1800 &&
-        /^(?:stop|pause|wait|hold on|freeze)$/i.test(normalizeText(transcript))
+        /^(?:stop|pause|wait|hold on|freeze)(?:\s+(?:it|this|that|now))?$/i.test(normalizeText(transcript))
       ) {
         return;
       }
@@ -1031,18 +1049,13 @@ export class CampusResQVoiceAssistant {
       clearTimeout(this.resumeRetryTimer);
       this.resumeRetryTimer = null;
     }
-    // On mobile phones, SpeechRecognition & SpeechSynthesis share hardware audio; only pause capture while Friday is speaking
-    // (don't block during background turn-by-turn TTS so user can say "stop"/"remove" mid-walk; isNavSpeechEcho filters echoes).
-    const blockForSpeaking = isMobileVoiceDevice()
-      ? this.isSpeaking
-      : !this.isSpeaking &&
-        typeof window !== "undefined" &&
-        (("speechSynthesis" in window && window.speechSynthesis.speaking) ||
-          Boolean(this.host.isSystemVoiceBusy?.()));
+    // On mobile phones, SpeechRecognition & SpeechSynthesis share hardware audio; only pause capture while Friday is speaking.
+    // On desktop, keep recognition active permanently so follow-up commands and barge-in never miss a word.
+    const blockForSpeaking = isMobileVoiceDevice() ? this.isSpeaking : false;
 
-    // Keep mic alive while Gemini is thinking so follow-up commands aren't dropped; only wait for TTS output
+    // Keep mic alive while Gemini is thinking so follow-up commands aren't dropped; only wait for mobile TTS output
     if (blockForSpeaking) {
-      this.scheduleResumeListening(isMobileVoiceDevice() ? 90 : 80);
+      this.scheduleResumeListening(80);
       return;
     }
     this.intentionalMicAbort = false;
@@ -1109,7 +1122,7 @@ export class CampusResQVoiceAssistant {
               utterance.lang = "en-US";
             }
             utterance.volume = 1;
-            utterance.rate = isMobile ? 1.02 : 1.07;
+            utterance.rate = isMobile ? 1.08 : 1.14;
             utterance.pitch = femaleVoice ? 1.08 : 1.18;
 
             // Keep strong reference on window to avoid Chrome SpeechSynthesisUtterance GC bug
@@ -1253,7 +1266,7 @@ export class CampusResQVoiceAssistant {
     ) {
       return {
         action: "pause_navigation",
-        reply: "Paused. Say proceed to continue.",
+        reply: "Paused. Say proceed.",
         _matchedLocal: true,
       };
     }
