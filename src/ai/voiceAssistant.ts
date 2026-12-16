@@ -2660,6 +2660,19 @@ export class CampusResQVoiceAssistant {
       });
 
       this.setMood("alert", `SOS Sent (${sosResult.incidentId || "Active"})`);
+      const emailStatus = sosResult.emailStatus;
+      if (emailStatus === "sent" || emailStatus === "already_sent") {
+        return `SOS response and email sent from ${sosResult.locationName}. Stay safely inside the room.`;
+      }
+      if (emailStatus === "queued_offline") {
+        return `Offline right now. SOS saved from ${sosResult.locationName} and ready for SMS.`;
+      }
+      if (emailStatus === "not_configured") {
+        return `SOS created from ${sosResult.locationName}, but server email is not configured. Copy the SOS link in the panel.`;
+      }
+      if (emailStatus === "failed") {
+        return `SOS created from ${sosResult.locationName}, but email delivery failed. Copy the SOS link in the panel.`;
+      }
       return `SOS response sent from ${sosResult.locationName}. Stay safely inside the room.`;
     }
 

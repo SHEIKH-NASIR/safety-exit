@@ -525,24 +525,35 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
-      // 7. Check SMTP Configuration (re-read .env in case credentials were updated at runtime)
+      // 7. Check Email Configuration (HTTPS port 443 providers work on Render Free; SMTP works locally)
       loadEnvConfig();
       const smtpHost = process.env.SMTP_HOST || "smtp.gmail.com";
       const smtpPort = parseInt(process.env.SMTP_PORT || "587", 10);
-      const smtpUser = process.env.SMTP_USER;
+      const smtpUser = (process.env.SMTP_USER || "").trim();
       const rawPass = process.env.SMTP_PASS;
       const cleanPass = rawPass ? rawPass.replace(/\s+/g, "").trim() : "";
-      const rescuerEmail = process.env.RESCUER_EMAIL || smtpUser;
+      const rescuerEmail = (process.env.RESCUER_EMAIL || smtpUser || "").trim();
 
-      const isConfigured = Boolean(
+      const emailWebhookUrl = (process.env.EMAIL_WEBHOOK_URL || "").trim();
+      const emailWebhookSecret = (process.env.EMAIL_WEBHOOK_SECRET || "").trim();
+      const resendApiKey = (process.env.RESEND_API_KEY || "").trim();
+      const resendFrom = (process.env.EMAIL_FROM || "CampusResQ Safety Beacon <onboarding@resend.dev>").trim();
+      const brevoApiKey = (process.env.BREVO_API_KEY || "").trim();
+
+      const hasHttpsMailer = Boolean(
+        (emailWebhookUrl && emailWebhookUrl.startsWith("https://")) ||
+        resendApiKey ||
+        brevoApiKey
+      );
+      const hasSmtpMailer = Boolean(
         smtpUser &&
         cleanPass &&
-        cleanPass !== "YOUR_NEW_GOOGLE_APP_PASSWORD" &&
-        rescuerEmail
+        cleanPass !== "YOUR_NEW_GOOGLE_APP_PASSWORD"
       );
+      const isConfigured = Boolean(rescuerEmail && (hasHttpsMailer || hasSmtpMailer));
 
       if (!isConfigured) {
-        console.log(`[SOS Notification] SMTP not configured. Incident ${incidentId} created without email dispatch.`);
+        console.log(`[SOS Notification] Email not configured (set RESEND_API_KEY / EMAIL_WEBHOOK_URL / BREVO_API_KEY or SMTP_*). Incident ${incidentId} created without email dispatch.`);
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({
           success: false,
@@ -553,22 +564,8 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
-      // 8. Dispatch Email via Nodemailer
+      // 8. Dispatch Email (HTTPS Port 443 first for Render Free compatibility, then SMTP fallback)
       try {
-        console.log(`[SOS Notification] Dispatching alert email for incident ${incidentId} to ${maskEmail(rescuerEmail)} via ${smtpHost}:${smtpPort}...`);
-        const transporter = nodemailer.createTransport({
-          host: smtpHost,
-          port: smtpPort,
-          secure: false, // port 587 uses STARTTLS
-          auth: {
-            user: smtpUser,
-            pass: cleanPass,
-          },
-          tls: {
-            rejectUnauthorized: true,
-          },
-        });
-
         const subject = `CampusResQ Emergency SOS — [${incidentId}]`;
         const locDisplay = victimLocation || "Reported Location";
         const buildingDisplay = victimBuilding || "Campus Building";
@@ -579,26 +576,23 @@ const server = http.createServer(async (req, res) => {
         const timeDisplay = timeReported || new Date().toLocaleTimeString();
         const hazardsDisplay = typeof hazardsCount === "number" ? hazardsCount : 0;
 
-        const mailOptions = {
-          from: `"CampusResQ Safety Beacon" <${smtpUser}>`,
-          to: rescuerEmail,
-          subject,
-          text: `🚨 CAMPUSRESQ EMERGENCY SOS ALERT\n\n` +
-            `Incident ID: ${incidentId}\n` +
-            `Status: CRITICAL RESCUE DISPATCH\n` +
-            `Victim Location: ${locDisplay}\n` +
-            `Building: ${buildingDisplay}\n` +
-            `Floor: ${floorDisplay}\n` +
-            `Coordinates: ${coordsDisplay}\n` +
-            `Time: ${timeDisplay}\n` +
-            `Active Red-Zone Hazards: ${hazardsDisplay}\n\n` +
-            `Open CampusResQ Rescuer Map:\n${sosUrl}\n\n` +
-            `Instructions for Responders:\n` +
-            `1. Open the rescue link above to launch the live navigation map.\n` +
-            `2. The victim's destination is locked to their reported location.\n` +
-            `3. Select an available building exterior entrance point to plot the safest route avoiding active red-zone hazards.\n` +
-            `4. Follow turn-by-turn guidance and Blue Dot navigation to reach the victim safely.`,
-          html: `
+        const textBody = `🚨 CAMPUSRESQ EMERGENCY SOS ALERT\n\n` +
+          `Incident ID: ${incidentId}\n` +
+          `Status: CRITICAL RESCUE DISPATCH\n` +
+          `Victim Location: ${locDisplay}\n` +
+          `Building: ${buildingDisplay}\n` +
+          `Floor: ${floorDisplay}\n` +
+          `Coordinates: ${coordsDisplay}\n` +
+          `Time: ${timeDisplay}\n` +
+          `Active Red-Zone Hazards: ${hazardsDisplay}\n\n` +
+          `Open CampusResQ Rescuer Map:\n${sosUrl}\n\n` +
+          `Instructions for Responders:\n` +
+          `1. Open the rescue link above to launch the live navigation map.\n` +
+          `2. The victim's destination is locked to their reported location.\n` +
+          `3. Select an available building exterior entrance point to plot the safest route avoiding active red-zone hazards.\n` +
+          `4. Follow turn-by-turn guidance and Blue Dot navigation to reach the victim safely.`;
+
+        const htmlBody = `
             <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 600px; margin: 0 auto; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden; box-shadow: 0 4px 20px rgba(0,0,0,0.08);">
               <div style="background: #dc2626; color: #ffffff; padding: 18px 24px;">
                 <div style="font-size: 12px; font-weight: 800; letter-spacing: 1.5px; text-transform: uppercase;">CampusResQ Safety Operations</div>
@@ -662,12 +656,147 @@ const server = http.createServer(async (req, res) => {
                 CampusResQ Emergency & Safe Route System · Automated Dispatch Alert
               </div>
             </div>
-          `,
-        };
+          `;
 
-        const info = await transporter.sendMail(mailOptions);
+        let deliveredId = "";
+        let transportUsed = "";
+        let lastErr = null;
+
+        // Try HTTPS Webhook (e.g. Google Apps Script Web App on user's Gmail — free on Render)
+        if (!deliveredId && emailWebhookUrl && emailWebhookUrl.startsWith("https://")) {
+          try {
+            console.log(`[SOS Notification] Dispatching alert for ${incidentId} via HTTPS Email Webhook to ${maskEmail(rescuerEmail)}...`);
+            const hookRes = await fetch(emailWebhookUrl, {
+              method: "POST",
+              redirect: "follow",
+              headers: { "Content-Type": "application/json" },
+              signal: AbortSignal.timeout(12000),
+              body: JSON.stringify({
+                secret: emailWebhookSecret || undefined,
+                to: rescuerEmail,
+                subject,
+                text: textBody,
+                html: htmlBody,
+                incidentId,
+                sosUrl,
+              }),
+            });
+            if (hookRes.ok) {
+              const hookText = await hookRes.text();
+              let parsedHook = null;
+              try { parsedHook = JSON.parse(hookText); } catch {}
+              if (!parsedHook || parsedHook.ok !== false) {
+                deliveredId = parsedHook?.id || `webhook-${incidentId}`;
+                transportUsed = "https-webhook";
+              } else {
+                lastErr = new Error(parsedHook.error || "Email webhook returned ok:false");
+              }
+            } else {
+              lastErr = new Error(`Email webhook HTTP ${hookRes.status}`);
+            }
+          } catch (e) {
+            lastErr = e;
+          }
+        }
+
+        // Try Resend HTTPS API (Port 443 — works on Render Free tier)
+        if (!deliveredId && resendApiKey) {
+          try {
+            console.log(`[SOS Notification] Dispatching alert for ${incidentId} via Resend HTTPS API to ${maskEmail(rescuerEmail)}...`);
+            const rsRes = await fetch("https://api.resend.com/emails", {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${resendApiKey}`,
+              },
+              signal: AbortSignal.timeout(12000),
+              body: JSON.stringify({
+                from: resendFrom,
+                to: [rescuerEmail],
+                subject,
+                text: textBody,
+                html: htmlBody,
+              }),
+            });
+            const rsJson = await rsRes.json().catch(() => ({}));
+            if (rsRes.ok && rsJson?.id) {
+              deliveredId = rsJson.id;
+              transportUsed = "resend-https";
+            } else {
+              lastErr = new Error(rsJson?.message || `Resend HTTP ${rsRes.status}`);
+            }
+          } catch (e) {
+            lastErr = e;
+          }
+        }
+
+        // Try Brevo HTTPS API (Port 443 — works on Render Free tier)
+        if (!deliveredId && brevoApiKey) {
+          try {
+            console.log(`[SOS Notification] Dispatching alert for ${incidentId} via Brevo HTTPS API to ${maskEmail(rescuerEmail)}...`);
+            const brRes = await fetch("https://api.brevo.com/v3/smtp/email", {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                "api-key": brevoApiKey,
+              },
+              signal: AbortSignal.timeout(12000),
+              body: JSON.stringify({
+                sender: { name: "CampusResQ Safety Beacon", email: smtpUser || rescuerEmail },
+                to: [{ email: rescuerEmail }],
+                subject,
+                textContent: textBody,
+                htmlContent: htmlBody,
+              }),
+            });
+            const brJson = await brRes.json().catch(() => ({}));
+            if (brRes.ok && (brJson?.messageId || brRes.status === 201)) {
+              deliveredId = brJson?.messageId || `brevo-${incidentId}`;
+              transportUsed = "brevo-https";
+            } else {
+              lastErr = new Error(brJson?.message || `Brevo HTTP ${brRes.status}`);
+            }
+          } catch (e) {
+            lastErr = e;
+          }
+        }
+
+        // Fallback: Nodemailer SMTP (localhost or paid hosting allowing outbound ports 587/465)
+        if (!deliveredId && hasSmtpMailer) {
+          console.log(`[SOS Notification] Dispatching alert email for incident ${incidentId} to ${maskEmail(rescuerEmail)} via ${smtpHost}:${smtpPort}...`);
+          const transporter = nodemailer.createTransport({
+            host: smtpHost,
+            port: smtpPort,
+            secure: smtpPort === 465,
+            connectionTimeout: 8000,
+            greetingTimeout: 8000,
+            socketTimeout: 10000,
+            auth: {
+              user: smtpUser,
+              pass: cleanPass,
+            },
+            tls: {
+              rejectUnauthorized: true,
+            },
+          });
+
+          const info = await transporter.sendMail({
+            from: `"CampusResQ Safety Beacon" <${smtpUser}>`,
+            to: rescuerEmail,
+            subject,
+            text: textBody,
+            html: htmlBody,
+          });
+          deliveredId = info.messageId || `smtp-${incidentId}`;
+          transportUsed = "smtp";
+        }
+
+        if (!deliveredId) {
+          throw lastErr || new Error("No working email transport succeeded.");
+        }
+
         sentIncidentEmails.set(incidentId, Date.now());
-        console.log(`[SOS Notification] ✅ Email alert for incident ${incidentId} accepted by mail server (Message ID: ${info.messageId}) for ${maskEmail(rescuerEmail)}.`);
+        console.log(`[SOS Notification] ✅ Email alert for incident ${incidentId} accepted (${transportUsed}, ID: ${deliveredId}) for ${maskEmail(rescuerEmail)}.`);
 
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({

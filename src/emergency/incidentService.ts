@@ -407,19 +407,34 @@ export class IncidentService {
       : getBackendApiCandidateUrls("/api/sos/notify-email");
 
     for (const url of candidateUrls) {
-      try {
-        const res = await fetch(url, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        });
-        const contentType = res.headers.get("content-type") || "";
-        if (res.ok && contentType.includes("application/json")) {
-          const data = await res.json();
-          return { ...data, smsHref };
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const res = await fetch(url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            signal:
+              typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+                ? AbortSignal.timeout(35000)
+                : undefined,
+            body: JSON.stringify(payload),
+          });
+          const contentType = res.headers.get("content-type") || "";
+          if (res.ok && contentType.includes("application/json")) {
+            const data = await res.json();
+            return { ...data, smsHref };
+          }
+          // Render Free dyno cold-start transient 502/503/504 -> retry once after 2s
+          if (attempt === 0 && (res.status === 502 || res.status === 503 || res.status === 504)) {
+            await new Promise((r) => setTimeout(r, 2000));
+            continue;
+          }
+          break;
+        } catch {
+          if (attempt === 0) {
+            await new Promise((r) => setTimeout(r, 1500));
+            continue;
+          }
         }
-      } catch {
-        // try next candidate endpoint
       }
     }
 
