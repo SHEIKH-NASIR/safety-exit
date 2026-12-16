@@ -422,18 +422,33 @@ export class SafeRouteService {
       }
 
       try {
+        const hasValidRoute = (d: any) =>
+          Boolean(
+            d &&
+              typeof d.distance === "number" &&
+              Array.isArray(d.coordinates) &&
+              d.coordinates.length > 0
+          );
         const dirOpts = buildDirectionOptions(mapData, zones, this.accessMode);
         let directions = dirOpts
           ? mapData.getDirections(startSpace, exitTarget as any, dirOpts)
           : mapData.getDirections(startSpace, exitTarget as any);
 
-        if (!directions && exitDoor?.center) {
+        if (!hasValidRoute(directions) && exitDoor?.center) {
           directions = dirOpts
             ? mapData.getDirections(startSpace, exitDoor.center, dirOpts)
             : mapData.getDirections(startSpace, exitDoor.center);
         }
 
-        if (!directions || typeof directions.distance !== "number") {
+        if (!hasValidRoute(directions)) {
+          const fallbackStart = (startSpace as any).center || startSpace;
+          const fallbackEnd = exitDoor?.center || (exitTarget as any).center || exitTarget;
+          directions = dirOpts
+            ? mapData.getDirections(fallbackStart, fallbackEnd, dirOpts)
+            : mapData.getDirections(fallbackStart, fallbackEnd);
+        }
+
+        if (!hasValidRoute(directions)) {
           console.log(`Candidate [${exit.id}] "${exit.name}": verificationStatus=${exit.verificationStatus}, REJECTED (No valid route available avoiding hazards)`);
           evaluatedExits.push({
             exit,

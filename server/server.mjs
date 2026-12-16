@@ -6,6 +6,7 @@
 // ==============================================================================
 
 import http from "node:http";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import url from "node:url";
@@ -34,6 +35,7 @@ function loadEnvConfig() {
 loadEnvConfig();
 
 const PORT = parseInt(process.env.PORT || "3000", 10);
+const SESSION_SIGNING_SECRET = (process.env.AUTH_SESSION_SECRET || crypto.randomBytes(32).toString("hex"));
 const DEFAULT_MAP_ID = process.env.MAPPEDIN_MAP_ID || "6878b313316caa000b260be4";
 const DEFAULT_ENV = (process.env.MAPPEDIN_ENV || "us").toLowerCase();
 const CORS_ORIGIN = process.env.CORS_ORIGIN || "*";
@@ -816,6 +818,93 @@ const server = http.createServer(async (req, res) => {
           incidentId,
         }));
       }
+    });
+    return;
+  }
+
+  // Role-Based Campus Access Session Endpoint (Student / Teacher / Guest)
+  if (url.pathname === "/api/auth/session") {
+    if (req.method !== "POST") {
+      res.setHeader("Allow", "POST, OPTIONS");
+      res.writeHead(405, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Method Not Allowed", message: "Only POST is allowed on this endpoint." }));
+      return;
+    }
+
+    if (origin && !isOriginAllowed(origin)) {
+      res.writeHead(403, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Forbidden", message: "Origin not allowed by CORS policy." }));
+      return;
+    }
+
+    const clientIp = getClientIp(req);
+    const rate = checkRateLimit(clientIp);
+    if (!rate.allowed) {
+      res.writeHead(429, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Too Many Requests", message: "Too many auth requests." }));
+      return;
+    }
+
+    let bodyRaw = "";
+    req.on("data", (chunk) => {
+      bodyRaw += chunk;
+      if (bodyRaw.length > 8 * 1024) req.destroy();
+    });
+
+    req.on("end", () => {
+      let body;
+      try {
+        body = JSON.parse(bodyRaw || "{}");
+      } catch {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Bad Request", message: "Invalid JSON payload." }));
+        return;
+      }
+
+      const role = typeof body?.role === "string" ? body.role.toLowerCase().trim() : "";
+      const email = typeof body?.email === "string" ? body.email.trim().toLowerCase() : "";
+      const enrollmentId = typeof body?.enrollmentId === "string" ? body.enrollmentId.trim() : "";
+
+      if (!["student", "teacher", "guest"].includes(role)) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Invalid Role", message: "Role must be student, teacher, or guest." }));
+        return;
+      }
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Invalid Email", message: "Valid email ID is required." }));
+        return;
+      }
+      if ((role === "student" || role === "teacher") && enrollmentId.length < 3) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Invalid ID", message: "Enrollment or Faculty ID is required." }));
+        return;
+      }
+
+      const now = Date.now();
+      const ttlMs = role === "guest" ? 4 * 60 * 60 * 1000 : 7 * 24 * 60 * 60 * 1000;
+      const session = {
+        role,
+        email,
+        enrollmentId: role === "guest" ? undefined : enrollmentId,
+        issuedAt: now,
+        expiresAt: now + ttlMs,
+      };
+      const payloadB64 = Buffer.from(JSON.stringify(session), "utf8").toString("base64url");
+      const sig = crypto
+        .createHmac("sha256", SESSION_SIGNING_SECRET)
+        .update(payloadB64)
+        .digest("base64url");
+
+      res.writeHead(200, {
+        "Content-Type": "application/json",
+        "Cache-Control": "no-store",
+      });
+      res.end(JSON.stringify({
+        ok: true,
+        session,
+        token: `${payloadB64}.${sig}`,
+      }));
     });
     return;
   }

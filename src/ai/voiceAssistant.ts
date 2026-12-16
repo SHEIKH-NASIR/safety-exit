@@ -31,6 +31,7 @@ export interface AiVenueSnapshot {
     destFloorId: string;
     destSpaceId: string;
     rescuerActive: boolean;
+    privacyRestricted?: boolean;
     isNavigating: boolean;
     isPaused?: boolean;
     hasPreparedRoute?: boolean;
@@ -2419,6 +2420,9 @@ export class CampusResQVoiceAssistant {
     venue: AiVenueSnapshot
   ): Promise<string> {
     if (cmd.action === "focus_space") {
+      if (venue.state.privacyRestricted) {
+        return "Guest privacy mode hides confidential rooms. Say where to start and go to navigate.";
+      }
       const b = this.resolveBuilding(venue, cmd.buildingId, cmd.buildingQuery);
       const sp = this.resolveSpace(
         venue,
@@ -2446,6 +2450,9 @@ export class CampusResQVoiceAssistant {
     }
 
     if (cmd.action === "focus_building") {
+      if (venue.state.privacyRestricted) {
+        return "Guest privacy mode limits browsing building interiors. Select your start and destination to navigate.";
+      }
       const building = this.resolveBuilding(venue, cmd.buildingId, cmd.buildingQuery);
       if (!building) {
         return "Building not found. Try School, Office Building 1, or Waterloo.";
@@ -2459,6 +2466,9 @@ export class CampusResQVoiceAssistant {
     }
 
     if (cmd.action === "set_floor") {
+      if (venue.state.privacyRestricted) {
+        return "Guest privacy mode keeps interior floor exploration locked. Say your destination to navigate.";
+      }
       const targetBuilding =
         this.resolveBuilding(venue, cmd.buildingId, cmd.buildingQuery) ||
         venue.buildings.find((b) => b.id === (this.pendingBuildingId || venue.state.focusedBuildingId)) ||

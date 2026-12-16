@@ -46,6 +46,14 @@ import {
   getQueuedSosCount,
   buildOfflineSmsSosHref,
 } from "./offline/offlineManager";
+import {
+  CampusSession,
+  clearCampusSession,
+  isPrivacyRestrictedRole,
+  loadCachedCampusSession,
+  renderCampusAccessGate,
+} from "./auth/accessGate";
+import { getBackendApiCandidateUrls } from "./emergency/incidentService";
 
 registerCampusOfflineWorker();
 let currentStartBuildingId: string = "fs_6878b1ed316caa000b260be2";
@@ -338,6 +346,58 @@ async function resolveMapDataOptions(): Promise<TGetMapDataOptions> {
 let startTomSelect: any = null;
 let endTomSelect: any = null;
 
+let activeCampusSession: CampusSession | null = null;
+const privacyLandmarkSpaceIds = new Set<string>();
+const isPrivacyRestrictedMode = () => isPrivacyRestrictedRole(activeCampusSession?.role);
+
+function syncPrivacyMapView() {
+  if (!mapView || !mapData || !isPrivacyRestrictedMode()) return;
+  try {
+    (mapView as any).Labels?.removeAll?.();
+  } catch {}
+
+  const allowedIds = new Set<string>(privacyLandmarkSpaceIds);
+  if (startSpaceSelector?.value) allowedIds.add(startSpaceSelector.value);
+  if (endSpaceSelector?.value) allowedIds.add(endSpaceSelector.value);
+
+  const spaces = mapData.getByType("space") || [];
+  for (const space of spaces) {
+    const spType = String((space as any).type || "").toLowerCase();
+    const spName = (space.name || "").trim();
+    const isCorridorOrStructure =
+      spType === "hallway" ||
+      !spName ||
+      /\b(hall|hallway|corridor|lobby|stair|stairs|stairwell|elevator|lift)\b/i.test(spName);
+
+    try {
+      if (isCorridorOrStructure) {
+        mapView.updateState(space, {
+          visible: true,
+          color: "#f1f5f9",
+          topColor: "#f1f5f9",
+          interactive: false,
+        });
+      } else {
+        // Hide interior room polygons so confidential room layouts stay obscured
+        mapView.updateState(space, {
+          visible: false,
+          interactive: false,
+        });
+        // Show ONLY the room name label (no interior geometry) for Start, Destination & corner landmarks
+        if (allowedIds.has(space.id) && spName) {
+          (mapView as any).Labels?.add?.(space, spName, {
+            rank: "always-visible",
+            appearance: {
+              color: "#0f172a",
+              backgroundColor: "#ffffff",
+            },
+          });
+        }
+      }
+    } catch {}
+  }
+}
+
 let previousColouredStart: Space | undefined;
 function onStartSpaceChange(event: any) {
   if (previousColouredStart) {
@@ -360,6 +420,7 @@ function onStartSpaceChange(event: any) {
     });
     previousColouredStart = spaceToColor;
   }
+  syncPrivacyMapView();
 }
 startSpaceSelector.onchange = onStartSpaceChange;
 
@@ -385,6 +446,7 @@ function onEndSpaceChange(event: any) {
     });
     previousColouredEnd = spaceToColor;
   }
+  syncPrivacyMapView();
 }
 endSpaceSelector.onchange = onEndSpaceChange;
 
@@ -464,6 +526,7 @@ resetButton.onclick = () => {
   mapView.Navigation.clear();
 
   activeInstructions = [];
+  privacyLandmarkSpaceIds.clear();
 
   spokenSteps.clear();
 
@@ -535,6 +598,7 @@ resetButton.onclick = () => {
       emergencyPanel.renderMapMarkers();
     }
   }
+  syncPrivacyMapView();
 
   // Restore colored spaces if any
   if (previousColouredStart && mapView) {
@@ -1887,31 +1951,123 @@ function showOfflineFallbackOverlay(reasonMsg?: string): void {
   overlay.querySelector("#crqOfflineQueueSosBtn")?.addEventListener("click", async () => {
     if (!snapshot || !sel || !out) return;
     const sp = snapshot.spaces.find((s) => s.id === sel.value);
-    const incId = `INC-OFF-${Date.now().toString(36).toUpperCase()}`;
-    const smsHref = buildOfflineSmsSosHref({
-      incidentId: incId,
-      locationName: sp?.name || sel.value,
-      floorName: sp?.floorLabel,
+    const res = await dispatchOfflineOrGateSos({
+      spaceId: sel.value,
+      spaceName: sp?.name || sel.value,
+      buildingId: sp?.buildingId,
+      floorId: sp?.floorId,
+      floorLabel: sp?.floorLabel,
       coordinates: sp ? { latitude: sp.lat, longitude: sp.lng } : undefined,
-    });
-    const url = new URL(window.location.href);
-    url.search = "";
-    url.searchParams.set("start", sel.value);
-    const emailRes = await incidentService.sendSosEmailNotification({
-      incidentId: incId,
-      sosUrl: url.toString(),
-      victimLocation: sp?.name || sel.value,
-      victimFloor: sp?.floorLabel,
-      victimCoordinates: sp ? { latitude: sp.lat, longitude: sp.lng } : undefined,
-      timeReported: new Date().toLocaleTimeString(),
+      notes: "Emergency SOS triggered from CampusResQ Offline Emergency Mode.",
     });
     updateOfflineIndicator();
     out.style.display = "block";
     out.innerHTML = `
-      <div style="font-weight:700; color:#b91c1c; margin-bottom:6px;">${emailRes.message}</div>
-      <a href="${smsHref}" style="display:inline-flex; align-items:center; gap:6px; background:#0f172a; color:#fff; text-decoration:none; padding:7px 12px; border-radius:8px; font-weight:700;">📩 Send Offline SMS SOS</a>
+      <div style="font-weight:700; color:${res.ok ? "#15803d" : "#b91c1c"}; margin-bottom:6px;">${res.message}</div>
+      <a href="${res.smsHref}" style="display:inline-flex; align-items:center; gap:6px; background:#0f172a; color:#fff; text-decoration:none; padding:7px 12px; border-radius:8px; font-weight:700;">📩 Send Offline SMS SOS</a>
     `;
   });
+}
+
+async function dispatchOfflineOrGateSos(req: {
+  spaceId: string;
+  spaceName: string;
+  buildingId?: string;
+  buildingName?: string;
+  floorId?: string;
+  floorLabel?: string;
+  coordinates?: { latitude: number; longitude: number };
+  notes?: string;
+}): Promise<{ ok: boolean; status: string; message: string; smsHref: string; sosUrl: string }> {
+  const bId = req.buildingId || CONFIGURED_BUILDINGS[0].id;
+  const bObj = CONFIGURED_BUILDINGS.find((b) => hazardStore.normalizeBuildingId(b.id) === hazardStore.normalizeBuildingId(bId));
+  const flId = req.floorId || bObj?.floorId || "Level 1";
+  const bName = req.buildingName || bObj?.name || "Campus Building";
+  const activeHazards = hazardStore.getActiveHazards();
+
+  const snapshot = incidentService.createSnapshot({
+    victimName: req.spaceName,
+    victimSpaceId: req.spaceId,
+    buildingId: bId,
+    buildingName: bName,
+    floorId: flId,
+    victimCoordinates: req.coordinates,
+    hazards: activeHazards,
+  });
+  const sosData = incidentService.encodeSnapshot(snapshot);
+  const url = new URL(window.location.href);
+  url.search = "";
+  url.searchParams.set("meet", req.spaceId);
+  url.searchParams.set("sos", "true");
+  url.searchParams.set("b", bId);
+  url.searchParams.set("fl", flId);
+  url.searchParams.set("inc", snapshot.incidentId);
+  url.searchParams.set("sosData", sosData);
+  const sosUrl = url.toString();
+
+  incidentService.createIncident({
+    reportedLocation: `${req.spaceName} (${bObj?.shortName || bName})`,
+    locationSpaceId: req.spaceId,
+    incidentType: "sos",
+    severity: "critical",
+    notes: req.notes || `Emergency SOS alert triggered from ${req.spaceName}.`,
+  });
+  void incidentService.syncWithBackend(snapshot.incidentId, snapshot);
+
+  const smsHref = buildOfflineSmsSosHref({
+    incidentId: snapshot.incidentId,
+    locationName: req.spaceName,
+    buildingName: bName,
+    floorName: req.floorLabel || flId,
+    coordinates: req.coordinates,
+  });
+
+  const emailRes = await incidentService.sendSosEmailNotification({
+    incidentId: snapshot.incidentId,
+    sosUrl,
+    victimLocation: req.spaceName,
+    victimBuilding: bName,
+    victimFloor: req.floorLabel || flId,
+    victimCoordinates: req.coordinates,
+    timeReported: new Date().toLocaleTimeString(),
+    hazardsCount: activeHazards.length,
+  });
+
+  return {
+    ok: emailRes.success,
+    status: emailRes.status,
+    message: emailRes.message,
+    smsHref: emailRes.smsHref || smsHref,
+    sosUrl,
+  };
+}
+
+let globalOfflineAutoFlushBound = false;
+function attachGlobalOfflineSosAutoFlush() {
+  if (globalOfflineAutoFlushBound || typeof window === "undefined") return;
+  globalOfflineAutoFlushBound = true;
+
+  const runFlush = async () => {
+    if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+    if (getQueuedSosCount() <= 0) return;
+    const res = await incidentService.flushPendingSosEmails();
+    updateOfflineIndicator();
+    if (res.flushed > 0) {
+      showToast(`✅ Back online — sent ${res.flushed} queued SOS alert email(s)!`);
+      setTimeout(hideToast, 4000);
+    }
+  };
+
+  window.addEventListener("offline", () => updateOfflineIndicator());
+  window.addEventListener("campusresq-offline-queue-changed", () => updateOfflineIndicator());
+  window.addEventListener("online", () => {
+    updateOfflineIndicator();
+    void runFlush();
+  });
+
+  if (typeof navigator === "undefined" || navigator.onLine !== false) {
+    void runFlush();
+  }
 }
 
 async function init(mapDataOptions: TGetMapDataOptions) {
@@ -1989,6 +2145,7 @@ async function init(mapDataOptions: TGetMapDataOptions) {
       });
     }
   });
+  syncPrivacyMapView();
 
   mapData.getByType("floor-stack").forEach((fs) => {
     if (!fs.facade?.center) return;
@@ -2154,6 +2311,22 @@ async function init(mapDataOptions: TGetMapDataOptions) {
       };
     });
 
+    // Extract corner/turn landmark room names mentioned along this route for Guest privacy mode
+    privacyLandmarkSpaceIds.clear();
+    if (isPrivacyRestrictedMode() && mapData) {
+      const allNamedSpaces = mapData.getByType("space").filter((s) => (s.name || "").trim().length >= 3);
+      for (const a of announcements) {
+        const txt = String(a.text || "").toLowerCase();
+        for (const sp of allNamedSpaces) {
+          const spName = sp.name.trim().toLowerCase();
+          if (txt.includes(spName)) {
+            privacyLandmarkSpaceIds.add(sp.id);
+          }
+        }
+      }
+      syncPrivacyMapView();
+    }
+
     if (positions) {
       let crossingSearchFrom = 0;
       for (const instr of withBuildingCrossings) {
@@ -2196,7 +2369,11 @@ async function init(mapDataOptions: TGetMapDataOptions) {
       !!exitRegistry.getBySpaceId(endSpaceSelector.value);
     const effectiveColor = isEmergencyRoute ? "#188038" : pathColor;
 
-    if (showPathCheckbox?.checked !== false || isEmergencyRoute) {
+    if (
+      (showPathCheckbox?.checked !== false || isEmergencyRoute) &&
+      Array.isArray(directions.coordinates) &&
+      directions.coordinates.length > 0
+    ) {
       mapView.Navigation.draw(directions, {
         pathOptions: {
           color: effectiveColor,
@@ -2584,19 +2761,24 @@ async function init(mapDataOptions: TGetMapDataOptions) {
           : hazardStore.getMappedinZones(mapData, sBuilding);
         const dirOpts = buildDirectionOptions(mapData, zones, safeRouteService.getAccessMode());
 
+        const hasValidCoords = (d: any) =>
+          Boolean(d && Array.isArray(d.coordinates) && d.coordinates.length > 0);
         let directions =
           dirOpts
             ? mapData.getDirections(start, end, dirOpts)
             : mapData.getDirections(start, end);
 
-        // Fallback: If routing directly to door failed, try door.center coordinate
-        if (!directions) {
+        // Fallback: If routing directly returned empty/no coordinates (e.g., disconnected space door), try center coordinates
+        if (!hasValidCoords(directions)) {
           const navStart = (start as any).center || start;
           const navEnd = (end as any).center || end;
           directions =
             dirOpts
               ? mapData.getDirections(navStart, navEnd, dirOpts)
               : mapData.getDirections(navStart, navEnd);
+        }
+        if (!hasValidCoords(directions)) {
+          directions = undefined;
         }
 
         // Intersection validation: verify route and endpoints do not cross active hazard polygon
@@ -2994,6 +3176,26 @@ async function init(mapDataOptions: TGetMapDataOptions) {
 
   const toolsDock = getOrCreateToolsPopover();
 
+  // Role & Sign-Out / Switch Role button inside tools dock
+  let roleSwitchBtn = document.getElementById("crqRoleSwitchBtn") as HTMLButtonElement | null;
+  if (!roleSwitchBtn) {
+    roleSwitchBtn = document.createElement("button");
+    roleSwitchBtn.id = "crqRoleSwitchBtn";
+    roleSwitchBtn.textContent = isPrivacyRestrictedMode() ? "🪪" : "🎓";
+    roleSwitchBtn.title = `${activeCampusSession?.displayName || "Campus Access"} — Click to Switch Role / Sign Out`;
+    styleUtilityPopoverButton(roleSwitchBtn);
+    toolsDock.popover.appendChild(roleSwitchBtn);
+    roleSwitchBtn.addEventListener("click", () => {
+      clearCampusSession();
+      window.location.reload();
+    });
+  }
+
+  if (isPrivacyRestrictedMode()) {
+    const emToggle = document.getElementById("emergencyModeToggle");
+    if (emToggle) emToggle.style.display = "none";
+  }
+
   // ------------------ DARK MODE TOGGLE ------------------
   const DARK_MODE_STORAGE_KEY = "bluedot-dark-mode";
 
@@ -3302,6 +3504,8 @@ async function init(mapDataOptions: TGetMapDataOptions) {
         emergencyPanel.updateEmailDeliveryStatus(result);
         if (result.status === "sent") {
           showToast("✅ Emergency SOS alert email sent successfully to rescuer!");
+        } else if (result.status === "queued_offline") {
+          showToast("📡 Offline: SOS saved & queued — auto-emails once internet returns (or use SMS).");
         } else if (result.status === "not_configured") {
           showToast("⚠️ SOS created. Email is not configured; copy the SOS link manually.");
         } else if (result.status === "already_sent") {
@@ -4735,17 +4939,7 @@ async function init(mapDataOptions: TGetMapDataOptions) {
       }
     } catch {}
   }
-  window.addEventListener("offline", () => updateOfflineIndicator());
-  window.addEventListener("campusresq-offline-queue-changed", () => updateOfflineIndicator());
-  window.addEventListener("online", async () => {
-    updateOfflineIndicator();
-    const res = await incidentService.flushPendingSosEmails();
-    updateOfflineIndicator();
-    if (res.flushed > 0) {
-      showToast(`✅ Back online — sent ${res.flushed} queued SOS alert email(s)!`);
-      setTimeout(hideToast, 4000);
-    }
-  });
+  attachGlobalOfflineSosAutoFlush();
 
   // Initialize CampusResQ Talking Face AI Voice Copilot
   const zoomCameraToSpaces = async (targetSpaces: Space[], opts?: { pitch?: number; minZoomLevel?: number }) => {
@@ -4821,6 +5015,7 @@ async function init(mapDataOptions: TGetMapDataOptions) {
         destFloorId: currentDestFloorId,
         destSpaceId: endSpaceSelector.value,
         rescuerActive: rescuerSession.isActive,
+        privacyRestricted: isPrivacyRestrictedMode(),
         isNavigating: fakePositionUpdater.isRunning(),
         isPaused: fakePositionUpdater.isPaused(),
         hasPreparedRoute:
@@ -5112,6 +5307,8 @@ async function init(mapDataOptions: TGetMapDataOptions) {
       if (emergencyPanel) {
         emergencyPanel.renderMapMarkers();
       }
+      privacyLandmarkSpaceIds.clear();
+      syncPrivacyMapView();
     },
     findNearestSafeExit: async (autoStartWalk = false) => {
       if (!startSpaceSelector.value && lastFocusedSpaceId) {
@@ -5276,6 +5473,11 @@ async function init(mapDataOptions: TGetMapDataOptions) {
   }
 
   const enterBuildingInside = async (buildingId: string) => {
+    if (isPrivacyRestrictedMode()) {
+      showToast("🔒 Guest Privacy Mode: Use Start & Destination or Friday AI to navigate.");
+      setTimeout(hideToast, 2500);
+      return false;
+    }
     const matchedBuilding = CONFIGURED_BUILDINGS.find(
       (b) => hazardStore.normalizeBuildingId(b.id) === hazardStore.normalizeBuildingId(buildingId)
     );
@@ -5507,6 +5709,7 @@ async function init(mapDataOptions: TGetMapDataOptions) {
       navFloorSelect.value = id;
     }
     emergencyPanel?.renderMapMarkers?.();
+    syncPrivacyMapView();
   });
 
   // ------------------ RECENTER SUPPORT ------------------
@@ -6172,21 +6375,117 @@ async function init(mapDataOptions: TGetMapDataOptions) {
     }
     applyPositionUpdate(position);
   }
+
+  // Run Front-Page Emergency Safe Exit or SOS only after all init() helpers and state are ready
+  if (activeCampusSession?.emergencyAction) {
+    const emAct = activeCampusSession.emergencyAction;
+    const resolveFrontSpace = (): Space | undefined => {
+      const all = mapData.getByType("space");
+      if (emAct.spaceId) {
+        const byId = all.find((s) => s.id === emAct.spaceId);
+        if (byId) return byId;
+      }
+      if (emAct.spaceName) {
+        const qName = emAct.spaceName.toLowerCase();
+        const byName =
+          all.find((s) => (s.name || "").trim().toLowerCase() === qName) ||
+          all.find((s) => (s.name || "").trim().toLowerCase().includes(qName));
+        if (byName) return byName;
+      }
+      const bCfg = CONFIGURED_BUILDINGS.find((b) => b.id === emAct.buildingId);
+      if (bCfg?.defaultStartSpaceId) {
+        return all.find((s) => s.id === bCfg.defaultStartSpaceId);
+      }
+      return all[0];
+    };
+
+    const chosenSp = resolveFrontSpace();
+    switchStartBuilding(emAct.buildingId, true);
+    if (chosenSp) {
+      const flId = typeof (chosenSp as any).floor === "string" ? (chosenSp as any).floor : (chosenSp as any).floor?.id;
+      if (flId) switchStartFloor(flId);
+      startSpaceSelector.value = chosenSp.id;
+      if (startTomSelect && typeof startTomSelect.addOption === "function") {
+        startTomSelect.addOption({ value: chosenSp.id, text: chosenSp.name });
+        startTomSelect.setValue(chosenSp.id);
+      }
+      onStartSpaceChange({ target: { value: chosenSp.id } });
+    }
+    try {
+      if (emAct.type === "safe_exit") {
+        await emergencyPanel.handleFindNearestExit({ suppressAlert: false });
+        syncPrivacyMapView();
+      } else if (emAct.type === "sos") {
+        await broadcastSosFromCurrentLocation("Emergency SOS triggered from CampusResQ Front Page.");
+      }
+    } catch (emErr) {
+      console.error("Front-page emergency action failed:", emErr);
+    }
+  }
 }
 
-// Load initial venue exactly once
-resolveMapDataOptions()
-  .then((options) => {
-    init(options);
-  })
-  .catch((err) => {
+// Role-based Access Gate -> Load Venue Map Data
+async function startAppWithAccessGate() {
+  attachGlobalOfflineSosAutoFlush();
+  const urlParams = new URLSearchParams(window.location.search);
+  const isRescuerLink = urlParams.get("sos") === "true";
+  const scannedStartId = urlParams.get("start");
+  const offlineSnap = loadCampusOfflineSnapshot();
+
+  if (isRescuerLink) {
+    activeCampusSession = {
+      role: "rescuer",
+      displayName: "SOS Rescuer Dispatch",
+      issuedAt: Date.now(),
+      expiresAt: Date.now() + 24 * 60 * 60 * 1000,
+    };
+  } else if (typeof navigator !== "undefined" && !navigator.onLine) {
+    const cached = loadCachedCampusSession();
+    if (cached && (cached.role === "student" || cached.role === "teacher")) {
+      activeCampusSession = cached;
+      showOfflineFallbackOverlay("Offline mode — signed in via cached Campus ID.");
+      return;
+    }
+  }
+
+  if (!activeCampusSession) {
+    activeCampusSession = await renderCampusAccessGate({
+      buildings: CONFIGURED_BUILDINGS,
+      offlineSnapshot: offlineSnap,
+      authCandidateUrls: getBackendApiCandidateUrls("/api/auth/session"),
+      preselectedStartSpaceId: scannedStartId,
+      cachedSession: loadCachedCampusSession(),
+      onOfflineEmergencySos: async (req) => {
+        const spSnap = offlineSnap?.spaces.find((s) => s.id === req.spaceId);
+        const res = await dispatchOfflineOrGateSos({
+          spaceId: req.spaceId || req.spaceName,
+          spaceName: req.spaceName,
+          buildingId: req.buildingId,
+          buildingName: req.buildingName,
+          floorId: spSnap?.floorId,
+          floorLabel: spSnap?.floorLabel,
+          coordinates: spSnap ? { latitude: spSnap.lat, longitude: spSnap.lng } : undefined,
+          notes: "Emergency SOS triggered from CampusResQ Front Page.",
+        });
+        return { ok: res.ok, message: res.message, smsHref: res.smsHref };
+      },
+    });
+  }
+
+  try {
+    const options = await resolveMapDataOptions();
+    await init(options);
+  } catch (err: any) {
     console.error("Initial map authentication error:", err);
     showAuthErrorToast(err?.message || "Failed to authenticate map venue.");
     updateOfflineIndicator();
     if (loadCampusOfflineSnapshot()) {
       showOfflineFallbackOverlay("Network unavailable — offline campus emergency mode active.");
     }
-  });
+  }
+}
+
+void startAppWithAccessGate();
 
 // Load a new venue
 loadMapButton.onclick = async () => {
