@@ -233,6 +233,35 @@ function normalizeSpokenNumbers(text: string): string {
   return s;
 }
 
+const MOBILE_KEYWORD_HINT_RE =
+  /\b(friday|waterloo|school|office|classroom|kitchen|bed\s*room|bedroom|porch|posh|level|floor|exit|sos|stuck|stop|pause|proceed|resume|remove|clear|fill|set|navigate|focus|principal)\b/i;
+
+function isMobileVoiceDevice(): boolean {
+  if (typeof navigator === "undefined") return false;
+  return /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || "");
+}
+
+function pickBestSpeechAlternative(result: any): { transcript: string; confidence: number } {
+  const len = typeof result?.length === "number" ? result.length : 1;
+  let bestTranscript = result?.[0]?.transcript?.trim() || "";
+  let bestConfidence = typeof result?.[0]?.confidence === "number" ? result[0].confidence : 1;
+  if (len <= 1) {
+    return { transcript: bestTranscript, confidence: bestConfidence };
+  }
+  for (let i = 0; i < len; i++) {
+    const alt = result?.[i];
+    const txt = alt?.transcript?.trim();
+    if (!txt) continue;
+    if (MOBILE_KEYWORD_HINT_RE.test(txt)) {
+      return {
+        transcript: txt,
+        confidence: typeof alt?.confidence === "number" && alt.confidence > 0 ? alt.confidence : bestConfidence,
+      };
+    }
+  }
+  return { transcript: bestTranscript, confidence: bestConfidence };
+}
+
 export class CampusResQVoiceAssistant {
   private host: AiCommandHost;
   private rootEl: HTMLElement | null = null;
@@ -249,7 +278,8 @@ export class CampusResQVoiceAssistant {
   private wantsContinuousListen = false;
   private resumeRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private isProcessingCommand = false;
-  private micPermissionChecked = false;
+  private mobileSpeechUnlocked = false;
+  private consecutiveNoSpeech = 0;
   private consecutiveMicErrors = 0;
   private sleepMode = false;
   private isSpeaking = false;
@@ -388,10 +418,14 @@ export class CampusResQVoiceAssistant {
             right: 12px;
           }
           .crq-ai-panel {
-            right: 68px;
-            bottom: 100px;
-            width: min(310px, calc(100vw - 82px));
-            max-height: min(350px, calc(100vh - 210px));
+            left: 10px;
+            right: 10px;
+            bottom: 72px;
+            width: auto;
+            max-height: min(56dvh, 380px);
+          }
+          #crqAiInput {
+            font-size: 16px !important;
           }
         }
       `;
@@ -475,10 +509,12 @@ export class CampusResQVoiceAssistant {
     });
 
     this.micBtn?.addEventListener("click", () => {
+      this.unlockMobileSpeech();
       this.toggleListening();
     });
 
     const submitInput = () => {
+      this.unlockMobileSpeech();
       const val = this.textInput?.value.trim() || "";
       if (!val) return;
       if (this.textInput) this.textInput.value = "";
@@ -495,6 +531,7 @@ export class CampusResQVoiceAssistant {
 
     root.querySelectorAll(".crq-ai-chip").forEach((chip) => {
       chip.addEventListener("click", () => {
+        this.unlockMobileSpeech();
         const cmd = chip.getAttribute("data-cmd");
         if (cmd) this.processTextCommand(cmd);
       });
@@ -688,11 +725,26 @@ export class CampusResQVoiceAssistant {
       if (confidence > 0 && confidence < 0.45 && !hasFriday) return true;
     }
 
-    if (confidence > 0 && confidence < 0.35 && !hasFriday && !hasExplicitCmd) {
+    const minConfidence = isMobileVoiceDevice() ? 0.15 : 0.35;
+    if (confidence > 0 && confidence < minConfidence && !hasFriday && !hasExplicitCmd) {
       return true;
     }
 
     return false;
+  }
+
+  private unlockMobileSpeech() {
+    if (this.mobileSpeechUnlocked) return;
+    this.mobileSpeechUnlocked = true;
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
+    try {
+      const warm = new SpeechSynthesisUtterance(" ");
+      warm.volume = 0;
+      warm.rate = 10;
+      window.speechSynthesis.speak(warm);
+    } catch {
+      // Non-fatal
+    }
   }
 
   private setupSpeechRecognition() {
@@ -701,10 +753,11 @@ export class CampusResQVoiceAssistant {
     if (!SpeechRec) return;
 
     const rec = new SpeechRec();
-    rec.lang = "en-US";
+    const browserLang = typeof navigator !== "undefined" ? navigator.language || "" : "";
+    rec.lang = /^en\b/i.test(browserLang) ? browserLang : "en-US";
     rec.interimResults = true;
     rec.continuous = false;
-    rec.maxAlternatives = 1;
+    rec.maxAlternatives = 3;
 
     rec.onstart = () => {
       if (this.resumeRetryTimer !== null) {
@@ -721,11 +774,12 @@ export class CampusResQVoiceAssistant {
 
     rec.onresult = (event: any) => {
       const result = event?.results?.[event.results.length - 1];
-      const transcript = result?.[0]?.transcript?.trim();
-      const confidence =
-        typeof result?.[0]?.confidence === "number" ? result[0].confidence : 1;
+      const picked = pickBestSpeechAlternative(result);
+      const transcript = picked.transcript;
+      const confidence = picked.confidence;
       if (!transcript || this.isNavSpeechEcho(transcript)) return;
       this.consecutiveMicErrors = 0;
+      this.consecutiveNoSpeech = 0;
 
       const venue = this.host.getVenueSnapshot();
       const isBusyOrNav =
@@ -799,8 +853,14 @@ export class CampusResQVoiceAssistant {
           "Microphone permission was denied. Please allow microphone access in your browser address bar, or type your command below."
         );
       } else if (err === "no-speech" && this.wantsContinuousListen) {
-        // Silence timeout is normal with continuous=false; resume quietly without flashing error UI
-        this.scheduleResumeListening(150);
+        this.consecutiveNoSpeech++;
+        // On mobile phones, avoid endless mic restart beeps when idle after 2 silence timeouts
+        if (isMobileVoiceDevice() && this.consecutiveNoSpeech >= 2) {
+          this.wantsContinuousListen = false;
+          this.setMood("idle", "Tap 🎙️ to speak");
+          return;
+        }
+        this.scheduleResumeListening(isMobileVoiceDevice() ? 250 : 150);
       } else if (this.wantsContinuousListen) {
         this.consecutiveMicErrors++;
         if (this.consecutiveMicErrors >= 4) {
@@ -839,8 +899,9 @@ export class CampusResQVoiceAssistant {
     this.recognition = rec;
   }
 
-  public async toggleListening() {
+  public toggleListening() {
     this.setExpanded(true);
+    this.unlockMobileSpeech();
 
     if (!this.recognition) {
       this.setMood("alert", "Speech recognition unavailable in this browser.");
@@ -866,24 +927,9 @@ export class CampusResQVoiceAssistant {
       return;
     }
 
-    // Request explicit microphone permission once per session and allow driver handle to settle
-    if (!this.micPermissionChecked && navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === "function") {
-      try {
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        stream.getTracks().forEach((t) => t.stop());
-        this.micPermissionChecked = true;
-        await new Promise((r) => setTimeout(r, 180));
-      } catch {
-        this.setMood("alert", "Microphone permission required.");
-        this.appendMessage(
-          "AI",
-          "Please allow microphone permission when prompted by your browser, or type your command below."
-        );
-        return;
-      }
-    }
-
+    // Trigger SpeechRecognition.start() synchronously inside user gesture (required by mobile Safari/Chrome)
     this.consecutiveMicErrors = 0;
+    this.consecutiveNoSpeech = 0;
     this.sleepMode = false;
     this.wantsContinuousListen = true;
     this.tryResumeListening();
@@ -910,14 +956,18 @@ export class CampusResQVoiceAssistant {
       clearTimeout(this.resumeRetryTimer);
       this.resumeRetryTimer = null;
     }
-    // Wait while processing a Gemini reply OR while external navigation turn-by-turn TTS is speaking
-    if (
-      this.isProcessingCommand ||
-      (!this.isSpeaking &&
+    // On mobile phones, SpeechRecognition & SpeechSynthesis share hardware audio; never capture while speaking
+    const blockForSpeaking = isMobileVoiceDevice()
+      ? this.isSpeaking ||
+        (typeof window !== "undefined" && "speechSynthesis" in window && window.speechSynthesis.speaking) ||
+        Boolean(this.host.isSystemVoiceBusy?.())
+      : !this.isSpeaking &&
         typeof window !== "undefined" &&
         (("speechSynthesis" in window && window.speechSynthesis.speaking) ||
-          this.host.isSystemVoiceBusy?.()))
-    ) {
+          Boolean(this.host.isSystemVoiceBusy?.()));
+
+    // Wait while processing a Gemini reply OR while TTS shouldn't be overlapped
+    if (this.isProcessingCommand || blockForSpeaking) {
       this.scheduleResumeListening(200);
       return;
     }
@@ -940,10 +990,21 @@ export class CampusResQVoiceAssistant {
 
       this.isSpeaking = true;
       this.currentSpokenText = text;
-      this.setMood("speaking", "Speaking... (interrupt anytime)");
+      this.setMood(
+        "speaking",
+        isMobileVoiceDevice() ? "Speaking..." : "Speaking... (interrupt anytime)"
+      );
 
-      // Keep SpeechRecognition active while speaking so user can interrupt Friday mid-sentence
-      if (this.wantsContinuousListen && !this.isListening) {
+      // Mobile shared audio hardware: stop recognition cleanly during TTS to avoid speaker echo & audio clipping.
+      // Desktop: keep SpeechRecognition active during Friday's speech for hands-free barge-in.
+      if (isMobileVoiceDevice()) {
+        if (this.isListening && this.recognition) {
+          try {
+            this.recognition.abort?.() || this.recognition.stop?.();
+          } catch {}
+          this.isListening = false;
+        }
+      } else if (this.wantsContinuousListen && !this.isListening) {
         setTimeout(() => this.tryResumeListening(), 60);
       }
 
@@ -998,7 +1059,7 @@ export class CampusResQVoiceAssistant {
                   this.setMood("listening", "Listening...");
                 } else {
                   this.setMood("idle", "Starting mic...");
-                  this.scheduleResumeListening(120);
+                  this.scheduleResumeListening(isMobileVoiceDevice() ? 380 : 120);
                 }
               } else {
                 this.setMood("idle", "Ready for next command");
