@@ -245,8 +245,23 @@ function normalizeSpokenNumbers(text: string): string {
   return s;
 }
 
-const MOBILE_KEYWORD_HINT_RE =
-  /\b(friday|waterloo|school|office|classroom|kitchen|lab|washroom|restroom|canteen|cafeteria|lobby|library|meeting|music|staff|bed\s*room|bedroom|porch|posh|level|floor|exit|sos|stuck|stop|pause|proceed|resume|remove|clear|fill|set|navigate|focus|principal)\b/i;
+function detectPreferredSpeechLang(): string {
+  try {
+    const saved = typeof localStorage !== "undefined" ? localStorage.getItem("crq_voice_lang") : null;
+    if (saved && /^en-[A-Z]{2}$/i.test(saved)) return saved;
+  } catch {}
+  const browserLang = typeof navigator !== "undefined" ? navigator.language || "" : "";
+  if (/^en-in$/i.test(browserLang)) return "en-IN";
+  const langs = typeof navigator !== "undefined" && Array.isArray(navigator.languages) ? navigator.languages : [];
+  if (langs.some((l) => /^en-in$/i.test(String(l)))) return "en-IN";
+  try {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+    if (/^Asia\/(Kolkata|Calcutta)$/i.test(tz) && (!browserLang || /^en\b/i.test(browserLang))) {
+      return "en-IN";
+    }
+  } catch {}
+  return /^en\b/i.test(browserLang) ? browserLang : "en-US";
+}
 
 function isMobileVoiceDevice(): boolean {
   if (typeof navigator === "undefined") return false;
@@ -260,17 +275,24 @@ function pickBestSpeechAlternative(result: any, venue?: AiVenueSnapshot): { tran
   if (len <= 1) {
     return { transcript: bestTranscript, confidence: bestConfidence };
   }
-  const hasVenueNameMatch = (txt: string): boolean => {
-    if (MOBILE_KEYWORD_HINT_RE.test(txt)) return true;
+  const hasRealVenueRoomMatch = (txt: string): boolean => {
     if (!venue) return false;
-    const norm = txt.toLowerCase();
+    const norm = normalizeRoomPhonetics(normalizeText(txt));
     return (
-      venue.buildings.some((b) => norm.includes(b.name.toLowerCase()) || norm.includes(b.shortName.toLowerCase())) ||
-      venue.spaces.some((s) => s.name.length >= 3 && norm.includes(s.name.toLowerCase()))
+      venue.buildings.some((b) => {
+        const bn = normalizeText(b.name);
+        const bs = normalizeText(b.shortName);
+        return (bn.length >= 4 && norm.includes(bn)) || (bs.length >= 4 && norm.includes(bs));
+      }) ||
+      venue.spaces.some((s) => {
+        const sn = normalizeRoomPhonetics(normalizeText(s.name));
+        return sn.length >= 4 && norm.includes(sn);
+      })
     );
   };
-  // Always keep alt[0] if it already matches a venue room/keyword OR has high confidence (>= 0.72)
-  if (hasVenueNameMatch(bestTranscript) || bestConfidence >= 0.72) {
+  // Never overwrite what the user actually said (alt[0]) unless alt[0] has low confidence (<0.55)
+  // AND fails to match any real venue place while alt[i] hits an actual building/room name cleanly.
+  if (hasRealVenueRoomMatch(bestTranscript) || bestConfidence >= 0.55) {
     return { transcript: bestTranscript, confidence: bestConfidence };
   }
   for (let i = 1; i < len; i++) {
@@ -278,11 +300,10 @@ function pickBestSpeechAlternative(result: any, venue?: AiVenueSnapshot): { tran
     const txt = alt?.transcript?.trim();
     if (!txt) continue;
     const altConf = typeof alt?.confidence === "number" ? alt.confidence : 0;
-    // Do not override alt[0] with near-zero confidence noise guesses
-    if (altConf > 0 && bestConfidence > 0 && altConf < bestConfidence * 0.35) {
+    if (altConf > 0 && bestConfidence > 0 && altConf < bestConfidence * 0.5) {
       continue;
     }
-    if (hasVenueNameMatch(txt)) {
+    if (hasRealVenueRoomMatch(txt)) {
       return {
         transcript: txt,
         confidence: altConf > 0 ? altConf : bestConfidence,
@@ -536,12 +557,15 @@ export class CampusResQVoiceAssistant {
           <button id="crqAiSendBtn" type="button" style="background:#2563eb; color:#fff; border:none; border-radius:8px; padding:8px 12px; font-size:12px; font-weight:700; cursor:pointer; flex-shrink:0;">Send</button>
         </div>
 
-        <div style="padding:5px 12px 9px; display:flex; justify-content:space-between; align-items:center; font-size:11px; color:#64748b; flex-shrink:0;">
+        <div style="padding:5px 12px 9px; display:flex; justify-content:space-between; align-items:center; gap:6px; font-size:11px; color:#64748b; flex-shrink:0;">
           <label style="display:flex; align-items:center; gap:5px; cursor:pointer;">
             <input id="crqAiAutoListen" type="checkbox" checked />
             <span>Keep listening after reply</span>
           </label>
-          <span id="crqAiBrainBadge">Hybrid AI (Free)</span>
+          <span style="display:flex; align-items:center; gap:6px;">
+            <button id="crqAiLangBtn" type="button" title="Switch speech recognition accent (Indian English / US English)" style="background:rgba(148,163,184,0.18); color:inherit; border:1px solid rgba(148,163,184,0.35); border-radius:999px; padding:1px 6px; font-size:10px; font-weight:700; cursor:pointer;">${detectPreferredSpeechLang() === "en-IN" ? "🇮🇳 IN" : "🇺🇸 US"}</button>
+            <span id="crqAiBrainBadge">Hybrid AI (Free)</span>
+          </span>
         </div>
       </div>
     `;
@@ -599,6 +623,27 @@ export class CampusResQVoiceAssistant {
       if (this.isSpeaking) {
         this.interruptSpeech();
       }
+    });
+
+    const langBtn = root.querySelector("#crqAiLangBtn") as HTMLButtonElement | null;
+    langBtn?.addEventListener("click", () => {
+      const next = this.recognition?.lang === "en-IN" ? "en-US" : "en-IN";
+      try {
+        localStorage.setItem("crq_voice_lang", next);
+      } catch {}
+      if (this.recognition) {
+        this.recognition.lang = next;
+        if (this.isListening) {
+          this.intentionalMicAbort = true;
+          try {
+            this.recognition.abort?.() || this.recognition.stop?.();
+          } catch {}
+          this.isListening = false;
+          this.scheduleResumeListening(80);
+        }
+      }
+      langBtn.textContent = next === "en-IN" ? "🇮🇳 IN" : "🇺🇸 US";
+      this.setMood(this.currentMood, `Accent set to ${next === "en-IN" ? "Indian English" : "US English"}`);
     });
 
     // Expose safe global hook for quick testing/keyboard shortcuts
@@ -816,8 +861,7 @@ export class CampusResQVoiceAssistant {
     if (!SpeechRec) return;
 
     const rec = new SpeechRec();
-    const browserLang = typeof navigator !== "undefined" ? navigator.language || "" : "";
-    rec.lang = /^en\b/i.test(browserLang) ? browserLang : "en-US";
+    rec.lang = detectPreferredSpeechLang();
     rec.interimResults = true;
     // Keep desktop mic streaming continuously across commands (zero teardown gap between sentences);
     // keep mobile single-utterance mode to avoid Android Chrome duplicate transcript bugs.
@@ -1789,15 +1833,16 @@ export class CampusResQVoiceAssistant {
       }
 
       for (const tok of qTokens) {
+        if (tok === "room" && sNorm !== "room") continue;
         if (tok.length >= 2) {
           if (sTokens.includes(tok)) score += 26;
-          else if (tok.length >= 3 && sNorm.includes(tok)) score += 14;
+          else if (tok.length >= 4 && sNorm.includes(tok)) score += 14;
         }
       }
 
       // Tie-breaker for duplicate names across floors (e.g. "Porch" on Level 1 vs Level 2):
       // prefer currently focused floor if inside this building, otherwise ground floor (Level 1)
-      if (score >= 18) {
+      if (score >= 24) {
         if (s.floorId && s.floorId === venue.state.focusedFloorId) score += 5;
         else if (s.floorId && s.floorId === firstFloorByBuilding.get(s.buildingId)) score += 3;
       }
@@ -1815,7 +1860,7 @@ export class CampusResQVoiceAssistant {
       if (!hasDigitMatch) return undefined;
     }
 
-    return bestScore >= 18 ? best : undefined;
+    return bestScore >= 24 ? best : undefined;
   }
 
   private suggestRoomsInBuilding(
